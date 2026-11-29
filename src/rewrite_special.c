@@ -111,6 +111,71 @@ static int try_popcnt(void *dc, instrlist_t *bb, instr_t *i)
     return 1;
 }
 
+/* ══════════ TZCNT / LZCNT (B-2037) ══════════
+ * На Penryn оба = #UD → trap → generic clean-call; на старте
+ * bun/opencode tzcnt исполнялся 4.19 МЛН раз (top generic op#1059)
+ * — ~минуты накладных расходов, из-за них фоновый сервис opencode
+ * не успевал стартовать в таймаут CLI.
+ * Точная inline-перепись через BSF/BSR (есть на Penryn нативно):
+ *   mov t, src                  (zero-extend для 32-бит)
+ *   mov dst, width              (64/32)
+ *   cmp t, 1                    ; CF=1 ⟺ src==0  (как у TZCNT/LZCNT)
+ *   bsf/bsr dst, t              ; ZF=1 ⟺ src==0 (SDM TZCNT/LZCNT:
+ *                               "ZF set iff source==0"); src==0 →
+ *                               dst не меняется (=width); src!=0 →
+ *                               dst=tz/lz. SF/OF/PF undefined у обоих.
+ * Семантика ПОЛНОСТЬЮ совпадает для всех входов, включая src==dst
+ * (src берётся из temp) и mem-операнд. */
+static int try_shiftcnt(void *dc, instrlist_t *bb, instr_t *i, int is_tz)
+{
+    opnd_t d0 = instr_get_dst(i, 0), s0 = instr_get_src(i, 0);
+    int dsz_i, di;
+    reg_id_t t, tw;
+    if (!reg_is_gpr_idx(d0, &di)) return 0;
+    if (opnd_get_size(d0) == OPSZ_8) dsz_i = 64;
+    else if (opnd_get_size(d0) == OPSZ_4) dsz_i = 32;
+    else return 0;                                /* 16-бит — в generic */
+    t = (di == gpr_idx(DR_REG_RAX)) ? DR_REG_RCX : DR_REG_RAX;
+    tw = t;
+    if (dsz_i == 32)
+        tw = reg_64_to_32(t);                     /* r32-запись обнуляет верх */
+    save_gpr_tmp(dc, bb, i, t);
+    /* t = zero-extended src (mem или reg; r32-загрузка обнуляет верх) */
+    if (opnd_is_memory_reference(s0))
+        pass_ins(dc, bb, i, INSTR_CREATE_mov_ld(
+            dc, opnd_create_reg(tw), s0));
+    else
+        pass_ins(dc, bb, i, INSTR_CREATE_mov_ld(
+            dc, opnd_create_reg(tw), s0));
+    /* dst = width (imm32, знакорасширенный — imm64 у mov/cmp не энкодится) */
+    pass_ins(dc, bb, i, INSTR_CREATE_mov_imm(
+        dc, d0, opnd_create_immed_int(dsz_i, OPSZ_4)));
+    /* CF=1 ⟺ src==0 */
+    pass_ins(dc, bb, i, INSTR_CREATE_cmp(
+        dc, opnd_create_reg(tw),
+        opnd_create_immed_int(1, OPSZ_4)));
+    /* ZF=1 ⟺ src==0; src==0 → dst остаётся width; src!=0 → dst=tz/lz */
+    if (is_tz)
+        pass_ins(dc, bb, i, INSTR_CREATE_bsf(dc, d0, opnd_create_reg(tw)));
+    else
+        pass_ins(dc, bb, i, INSTR_CREATE_bsr(dc, d0, opnd_create_reg(tw)));
+    load_gpr_tmp(dc, bb, i, t);
+    instrlist_remove(bb, i);
+    instr_destroy(dc, i);
+    return 1;
+}
+static int g_tzcnt_inline_gate = 1;   /* B-2037-BISECT: 0 = маршрут trap→generic */
+
+static int try_tzcnt(void *dc, instrlist_t *bb, instr_t *i)
+{
+    if (!g_tzcnt_inline_gate) return 0;
+    return try_shiftcnt(dc, bb, i, 1);
+}
+static int try_lzcnt(void *dc, instrlist_t *bb, instr_t *i)
+{
+    return try_shiftcnt(dc, bb, i, 0);
+}
+
 /* ══════════ MOVBE ══════════ */
 static int try_movbe(void *dc, instrlist_t *bb, instr_t *i)
 {
@@ -1006,6 +1071,8 @@ int try_rewrite_special(void *dc, instrlist_t *bb, instr_t *i)
     int opc = instr_get_opcode(i);
     switch (opc) {
     case OP_popcnt: return try_popcnt(dc, bb, i);
+    case OP_tzcnt: return try_tzcnt(dc, bb, i);
+    case OP_lzcnt: return try_lzcnt(dc, bb, i);
     case OP_vpmovmskb: if (!g_disable_msk) return try_pmovmskb(dc, bb, i); return 0;
     case OP_vmovmskps: case OP_vmovmskpd: if (!g_disable_msk) return try_vmovmsk(dc, bb, i); return 0;
     case OP_movbe: return try_movbe(dc, bb, i);

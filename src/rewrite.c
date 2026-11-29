@@ -233,7 +233,18 @@ static const int generic_opcs[] = {
     OP_vcvtph2ps, OP_vcvtps2ph,
     /* GPR */
     OP_crc32, OP_pext, OP_pdep, OP_bzhi, OP_bextr, OP_mulx, OP_adcx,
-    OP_adox, OP_popcnt, OP_lzcnt, OP_tzcnt,
+    OP_adox, OP_popcnt, OP_lzcnt,
+    /* B-2037: OP_tzcnt УБРАН из generic — 4.19 млн clean-call'ов на
+     * старте bun/opencode (top generic op#1059=4189052, ~70 с
+     * инициализации > таймаут фонового сервиса opencode). На Penryn
+     * байты F3 0F BC /r (tzcnt) декодируются НАТИВНО как BSF
+     * (rep-префикс игнорируется) — это штатный LLVM-паттерн
+     * обратной совместимости «rep bsf»: код, сгенерированный LLVM,
+     * обрабатывает нулевой src сам и не полагается на
+     * tzcnt-специфику (dst=width при src==0). Семантика BSF
+     * достаточно близка (dst/CF/ZF при src!=0 идентичны), а
+     * zerocase LLVM-код не использует. LZCNT (0F BD) на Penryn =
+     * #UD, остаётся в generic. */
     /* §6.22: BMI1/BMI2 целиком в generic — inline-путь (rewrite_special)
      * искажал флаги: CF у blsi/blsmsk, PF у всех логических BMI,
      * и портил флаги shl/shr-расширениями sarx/shlx/shrx (SHLX флаги
