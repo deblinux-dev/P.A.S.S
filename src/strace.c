@@ -689,10 +689,11 @@ static bool sc_pre(void *drcontext, int sysnum)
      * на NT-номерах они дали бы ложную печать (59 = NtReadVirtualMemory). */
     {
         const char *nm = nt_name(sysnum);
+        thread_id_t tid = dr_get_thread_id(drcontext);
         if (nm != NULL)
-            dr_fprintf(STDERR, "[SC %d %s] %p %p %p\n", sysnum, nm, a0, a1, a2);
+            dr_fprintf(STDERR, "[T%d|SC %d %s] %p %p %p\n", tid, sysnum, nm, a0, a1, a2);
         else
-            dr_fprintf(STDERR, "[SC %d] %p %p %p\n", sysnum, a0, a1, a2);
+            dr_fprintf(STDERR, "[T%d|SC %d] %p %p %p\n", tid, sysnum, a0, a1, a2);
     }
     /* B-2018: расшифровка аллокационной семьи — дерефы размеров/защиты.
      * Без этого по [SC 118/24] не видно, ЧТО резервирует mimalloc
@@ -760,8 +761,7 @@ static bool sc_pre(void *drcontext, int sysnum)
 #else
     if (sysnum == 1 /*write*/ || sysnum == 20 /*writev*/) {
         dr_fprintf(STDERR, "[SC %d] %p %p %p", sysnum, a0, a1, a2);
-        if (sysnum == 1 && (a0 == 1 || a0 == 2) && a1 && a2 && a2 <= 128) {
-            uint8_t tmp[128];
+        if (sysnum == 1 && (a0 == 1 || a0 == 2) && a1 && a2 && a2 <= 128) {            uint8_t tmp[128];
             size_t n = (size_t)a2;
             if (dr_safe_read((void *)a1, n, tmp, NULL)) {
                 dr_fprintf(STDERR, " \"");
@@ -807,6 +807,35 @@ static bool sc_pre(void *drcontext, int sysnum)
 static void sc_post(void *drcontext, int sysnum)
 {
     ptr_int_t res;
+    /* B-2036: NtCreateThreadEx (SC 193) — стартовый адрес создаваемого
+     * потока. opencode: родитель ждёт handshake, созданный поток не
+     * получает [TH] init (DR не инструментует) — смотрим, ЧЬЯ это
+     * стартовая функция (app/bun/DR/ntdll). */
+    if (sysnum == 193 && res == 0) {
+        static volatile long thc_log;
+        if (thc_log < 8) {
+            ptr_int_t start = dr_syscall_get_param(drcontext, 4);
+            ptr_int_t ctx = dr_syscall_get_param(drcontext, 5);
+            module_data_t *md = (start > 0x10000)
+                ? dr_lookup_module((app_pc)(uintptr_t)start) : NULL;
+            thc_log++;
+            if (md != NULL) {
+                const char *nm = dr_module_preferred_name(md);
+                dr_fprintf(STDERR,
+                           "[P.A.S.S.][THX] NtCreateThreadEx: start=%s+0x%06x"
+                           " ctx=%p\n",
+                           nm != NULL ? nm : "?",
+                           (unsigned)(start - (ptr_int_t)(uintptr_t)md->start),
+                           (void *)(uintptr_t)ctx);
+                dr_free_module_data(md);
+            } else {
+                dr_fprintf(STDERR,
+                           "[P.A.S.S.][THX] NtCreateThreadEx: start=%p"
+                           " ctx=%p (вне модулей)\n",
+                           (void *)(uintptr_t)start, (void *)(uintptr_t)ctx);
+            }
+        }
+    }
     /* B-2032: SCRING — фикс возврата syscall'ов (до гейта трейса,
      * см. note_pre): пара pre/post замыкается даже без -strace */
     res = dr_syscall_get_result(drcontext);
@@ -822,8 +851,8 @@ static void sc_post(void *drcontext, int sysnum)
      * «memory allocation of N bytes failed»: видно, КАКОЙ VirtualAlloc
      * и С КАКИМ статусом отказал (0xC0000017 = NO_MEMORY и т.п.). */
     if (nt_status_interesting(sysnum))
-        dr_fprintf(STDERR, "[SC %d ->] %p (%s)\n", sysnum, res,
-                   (res == 0) ? "STATUS_SUCCESS" : "FAIL");
+        dr_fprintf(STDERR, "[T%d|SC %d ->] %p (%s)\n", dr_get_thread_id(drcontext),
+                   sysnum, res, (res == 0) ? "STATUS_SUCCESS" : "FAIL");
     /* B-2019: фактическая база результата аллокационного семейства.
      * Для SC 24/118 — куда встал резерв/коммит (у B-2018 было видно
      * только ЗАПРОШЕННОЕ base, но 1GB-резерв шёл с base=0 = выбор ОС,

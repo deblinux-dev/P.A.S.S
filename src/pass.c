@@ -302,10 +302,32 @@ void pass_ensure_tls(void *dc)
 static void pass_thread_init(void *dc)
 {
     pass_ensure_tls(dc);
+    /* B-2036: лог жизненного цикла потоков — opencode: родитель создаёт
+     * поток (SC 193) и ждёт handshake (address-wait), созданный поток
+     * ИСЧЕЗАЕТ не разбудив; дамп покажет init/exit созданных потоков.
+     * Только под -strace: dr_fprintf в thread-init DR-внутреннего потока
+     * (SPINW-сэмплер) падал в drmgr+0x1bd8 при совместном запуске. */
+    if (g_strace) {
+        static volatile long thlog;
+        if (thlog < 20) {
+            thlog++;
+            dr_fprintf(STDERR, "[P.A.S.S.][TH] init tid=%llu\n",
+                       (unsigned long long)dr_get_thread_id(dc));
+        }
+    }
 }
 
 static void pass_thread_exit(void *dc)
 {
+    /* B-2036: см. pass_thread_init — фиксируем КАЖДЫЙ выход потока */
+    if (g_strace) {
+        static volatile long thlog;
+        if (thlog < 20) {
+            thlog++;
+            dr_fprintf(STDERR, "[P.A.S.S.][TH] exit tid=%llu\n",
+                       (unsigned long long)dr_get_thread_id(dc));
+        }
+    }
     uint8_t *buf = (uint8_t *)drmgr_get_tls_field(dc, g_tls_idx_buf);
     if (buf != NULL)
         dr_thread_free(dc, buf, BUF_SIZE);
