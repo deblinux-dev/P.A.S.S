@@ -1820,8 +1820,15 @@ static void string_op(estate_t *st, emu_desc_t *d, int is_estr, int is_stri)
     for (int i = 0; i < ne; i++) {
         switch (pol) {
         case 1: R2[i] = R1[i] ^ 1; break;                   /* все биты */
+        case 2: R2[i] = R1[i] && v2[i]; break;              /* B-2037: mask+
+             * = IntRes1 AND-ed с валидностью SRC2 (SDM Table 4-4,
+             * imm8[5:4]=10). Было «masked+ == positive (!)» — неверно:
+             * на невалидных SRC2 R1=1 давал лишние единицы (ловилось
+             * equal-each+mask+ на NUL-обрубленных строках: ECX=0 вместо
+             * ne). Полярности pol=3 этот случай не касался — поэтому
+             * t_istr.S его и не поймал.                                   */
         case 3: R2[i] = v2[i] ? (R1[i] ^ 1) : R1[i]; break; /* только валидные */
-        default: R2[i] = R1[i]; break;                      /* + и masked+ */
+        default: R2[i] = R1[i]; break;                      /* + */
         }
     }
 
