@@ -90,16 +90,29 @@ typedef struct {
     unsigned long long timestamp;
     unsigned long long rva_map_global;
     unsigned long long rva_map_static;
+    /* B-2036: ячейки page-map init (0 = неизвестны — фикс не
+     * применяется). Порядок захвата: cmpxchg 0->owner в INIT_LOCK,
+     * держатель держит SRWLOCK; НОРМАЛЬНОЕ завершение = STATE->1
+     * (+ flag->1). Под PASS fail-путь не завершает state и не
+     * освобождает SRWLOCK → новый поток ждёт вечно. */
+    unsigned long long rva_init_lock;
+    unsigned long long rva_init_srw;
+    unsigned long long rva_init_state;
+    unsigned long long rva_init_flag;
     const char*        label;
 } b23_profile;
 
 static const b23_profile b23_profiles[] = {
   /* bun 1.4.5 std (bun_new.exe / bun_baseline.exe) */
   { 0x06FEF000ull, 0x6AFEA993ull, 0x069B76C0ull, 0x069B7860ull,
+    0x06AC8168ull, 0x06AC8170ull, 0x06AC8300ull, 0x06AC8370ull,
     "bun 1.4.5 std" },
-  /* bun 1.4.4 (встроен в opencode.exe; тот же mimalloc-лейаут,
-   * сигнатура статической карты совпадает побайтно) */
+  /* bun 1.4.4 (opencode.exe и bun.exe standalone; ячейки сняты с
+   * живого зависшего процесса: state=claim+0x198, flag=claim+0x208,
+   * lock/srw рядом; state=0x10039c000 (obj), srw=0x104bff823
+   * (wait-block, bit0)) */
   { 0x10B7F000ull, 0x6AD9CC4Full, 0x069A06C0ull, 0x069A0860ull,
+    0x06AB15E8ull, 0x06AB15F0ull, 0x06AB1780ull, 0x06AB17F0ull,
     "bun 1.4.4 (opencode)" },
 };
 
@@ -238,6 +251,83 @@ static int b23_autodetect(uintptr_t base,
  * Вызывается из dr_client_main ПОСЛЕ parse_options, до старта
  * приложения (клиент инициализируется на инъекции).
  */
+static uintptr_t g_b23_base = 0;          /* база образа (если фикс применён) */
+static unsigned long long g_b23_rva_global = 0;
+/* B-2036: ячейки init активного профиля (0 = автодетект/неизвестно) */
+static unsigned long long g_b23_c_lock, g_b23_c_srw, g_b23_c_state, g_b23_c_flag;
+
+void pass_b2023_threadfix(unsigned long long teb)
+{
+    /* B-2036 (профильный): page-map init захвачен (STATE = указатель
+     * владельца/объекта, не 0/1), но fail-путь под PASS не завершает
+     * его (STATE->1) и не освобождает SRWLOCK → каждый НОВЫЙ поток
+     * блокируется навечно в ожидании инициализации (дедлок Worker/
+     * opencode). Вызывается на thread-init нового потока; захват
+     * может случиться и позже — тогда подхватывает pass_b2023_waitfix
+     * в pre-syscall NtWaitForAlertByThreadId. */
+    volatile unsigned long long* lock_cell;
+    volatile unsigned long long* srw_cell;
+    volatile unsigned long long* state_cell;
+    unsigned long long lv, sv, rw;
+    (void)teb;
+    if (g_b23_base == 0 || g_b23_c_state == 0)
+        return;
+    lock_cell = (volatile unsigned long long*)(g_b23_base + g_b23_c_lock);
+    srw_cell  = (volatile unsigned long long*)(g_b23_base + g_b23_c_srw);
+    state_cell= (volatile unsigned long long*)(g_b23_base + g_b23_c_state);
+    lv = *lock_cell;
+    sv = *state_cell;
+    if ((sv == 0 || sv == 1) && (lv == 0 || lv == 1))
+        return;   /* init не захвачен или уже завершён — трогать нельзя */
+    *lock_cell = 1;
+    *state_cell = 1;
+    rw = *srw_cell;
+    if (rw & 1ull)
+        *srw_cell = 0;   /* брошенный SRWLock освобождаем */
+    b23_out("[P.A.S.S.][PAGEMAP] B-2036: захваченный и брошенный page-map "
+            "init завершён принудительно (state=1, SRWLock освобождён) — "
+            "ожидание нового потока снято\r\n");
+}
+
+int pass_b2023_waitfix(unsigned long long wait_addr)
+{
+    /* B-2036: поток УЖЕ собрался ждать (NtWaitForAlertByThreadId) на
+     * ячейке незавершённого init. Форсим завершение и говорим
+     * вызывающему (strace.c sc_pre) отменить syscall с результатом 0
+     * (STATUS_SUCCESS = «разбужен алертом») — ждущий пересмотрит
+     * условие и пойдёт дальше. Возвращает 1 = syscall отменён. */
+    if (g_b23_base == 0 || g_b23_c_state == 0 || wait_addr == 0)
+        return 0;
+    if (wait_addr != g_b23_base + g_b23_c_srw &&
+        wait_addr != g_b23_base + g_b23_c_lock &&
+        wait_addr != g_b23_base + g_b23_c_state &&
+        wait_addr != g_b23_base + g_b23_c_flag)
+        return 0;
+    {
+        volatile unsigned long long* state_cell =
+            (volatile unsigned long long*)(g_b23_base + g_b23_c_state);
+        volatile unsigned long long* lock_cell =
+            (volatile unsigned long long*)(g_b23_base + g_b23_c_lock);
+        unsigned long long sv = *state_cell;
+        unsigned long long lv = *lock_cell;
+        if ((sv == 0 || sv == 1) && (lv == 0 || lv == 1))
+            return 0;   /* завершён легитимно — пусть ждёт как хочет */
+        *lock_cell = 1;
+        *state_cell = 1;
+        {
+            volatile unsigned long long* srw_cell =
+                (volatile unsigned long long*)(g_b23_base + g_b23_c_srw);
+            unsigned long long rw = *srw_cell;
+            if (rw & 1ull)
+                *srw_cell = 0;
+        }
+        b23_out("[P.A.S.S.][PAGEMAP] B-2036: ожидание на брошенном "
+                "page-map init перехвачено — init завершён, syscall "
+                "отменён (STATUS_SUCCESS)\r\n");
+        return 1;
+    }
+}
+
 void pass_b2023_pagemap_install(void)
 {
     uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
@@ -265,6 +355,15 @@ void pass_b2023_pagemap_install(void)
         rva_static = s;
         label_auto = 1;
         pr = NULL;
+        /* B-2036: автодетект-образам (та же сигнатура карты mimalloc
+         * 3.5.x = тот же лейаут секции) даём ячейки init профиля
+         * bun 1.4.4; защита от ложного срабатывания — гвард
+         * «claimed-not-completed» в threadfix/waitfix (форс только
+         * когда state/lock != 0/1, т.е. реально захвачено). */
+        g_b23_c_lock  = b23_profiles[1].rva_init_lock;
+        g_b23_c_srw   = b23_profiles[1].rva_init_srw;
+        g_b23_c_state = b23_profiles[1].rva_init_state;
+        g_b23_c_flag  = b23_profiles[1].rva_init_flag;
     } else {
         pr = &b23_profiles[prof];
         rva_global = pr->rva_map_global;
@@ -273,11 +372,15 @@ void pass_b2023_pagemap_install(void)
 
     old_map  = *(volatile unsigned long long*)(base + rva_global);
     st1 = st2 = st3 = 0;
-    if (prof == 0) {
-        /* диагностика init доступна только для профиля bun 1.4.5 */
-        st1 = *(volatile unsigned long long*)(base + 0x6AC8168ull);
-        st2 = *(volatile unsigned long long*)(base + 0x6AC8370ull);
-        st3 = *(volatile unsigned long long*)(base + 0x6AC8300ull);
+    if (pr != NULL && pr->rva_init_state != 0) {
+        /* диагностика init доступна для профилей с известными ячейками */
+        st1 = *(volatile unsigned long long*)(base + pr->rva_init_lock);
+        st2 = *(volatile unsigned long long*)(base + pr->rva_init_flag);
+        st3 = *(volatile unsigned long long*)(base + pr->rva_init_state);
+        g_b23_c_lock  = pr->rva_init_lock;
+        g_b23_c_srw   = pr->rva_init_srw;
+        g_b23_c_state = pr->rva_init_state;
+        g_b23_c_flag  = pr->rva_init_flag;
     }
     stat_cnt = *(volatile unsigned long long*)(base + rva_static + 0x00);
     stat_cap = *(volatile unsigned long long*)(base + rva_static + 0x08);
@@ -331,6 +434,8 @@ void pass_b2023_pagemap_install(void)
     }
     *(volatile unsigned long long*)(base + rva_global) =
         (unsigned long long)(uintptr_t)map;
+    g_b23_base = base;
+    g_b23_rva_global = rva_global;
 
     b23_out("[P.A.S.S.][PAGEMAP] B-2023: динамическая page-map карта установлена (замена недостаточной)\r\n");
     if (label_auto) {
@@ -352,6 +457,82 @@ void pass_b2023_pagemap_install(void)
     b23_log_ll(" count=", PM_COUNT, "");
     b23_log_ll(" cap=", PM_CAP, " (VA до ~132 ТиБ, субмапы on-demand)\r\n");
     b23_log_ll("  мигрировано субмап: ", migrate_n, "\r\n");
+
+    /* B-2036: PRE-SEED субмап. Дедлок Worker-потоков bun 1.4.x под PASS:
+     * все потоки блокированы в NtWaitForAlertByThreadId, один — по адресу,
+     * совпадающему со смещением SRWLock карты (+0x28). Главная гипотеза —
+     * конкурентный map_grow/субмапа on-demand (0xB970 → mi_os_prim_alloc →
+     * cmpxchg [map+0x30+idx*8]) из нового потока: путь недостижим нативно
+     * (карта mimalloc не растёт в норме) и потому не выстрадан.
+     * Фикс-эксперимент: заранее аллоцировать N субмап, чтобы on-demand
+     * путь не вызывался вовсе. Субмапа = 64 КиБ занулённой памяти
+     * (идентично встроенной субмапе #0 = хвост нашей аллокации).
+     * 1024 субмап покрывают 1024 top-региона × 512 МиБ = 512 ГиБ VA. */
+    {
+        const unsigned long long B23_PRESEED = 1024;
+        unsigned long long seeded = 0;
+        unsigned long long start = migrate_n;
+        unsigned long long end = start + B23_PRESEED;
+        if (end > PM_COUNT) end = PM_COUNT;
+        for (k = (int)start; k < (int)end; k++) {
+            unsigned long long e = *(volatile unsigned long long*)
+                (map + 0x30 + (unsigned long long)k * 8);
+            if (e != 0)
+                continue;   /* мигрированный/уже занятый слот не трогаем */
+            {
+                unsigned char* sub = (unsigned char*)VirtualAlloc(
+                    NULL, (SIZE_T)0x10000,
+                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if (sub == NULL)
+                    break;  /* дальше пусть растёт on-demand */
+                *(volatile unsigned long long*)(map + 0x30 +
+                    (unsigned long long)k * 8) =
+                    (unsigned long long)(uintptr_t)sub;
+                seeded++;
+            }
+        }
+        b23_log_ll("  pre-seed субмап: ", seeded,
+                   " (on-demand рост отключён для предвыделенных)\r\n");
+    }
+
+    /* B-2036: ПРИНУДИТЕЛЬНОЕ ЗАВЕРШЕНИЕ init-state при установке
+     * карты (профильные ячейки). Улика 1.4.5: pmstate=TEB (не 1!),
+     * flag=1 уже при старте клиента — init захвачен на фазе лоадера,
+     * fail-путь под PASS не завершил state и не освободил SRWLock.
+     * Для 1.4.4 захват происходит позже (ячейки 0 при установке) —
+     * там сработает pass_b2023_threadfix из thread-init нового потока.
+     * Наша карта полностью функциональна, поэтому init объявляем
+     * завершённым: state=1, lock=1, SRWLock освобождаем записью 0
+     * (ожидающих ещё нет — однопоточная фаза). */
+    if (g_b23_c_state != 0) {
+        volatile unsigned long long* lock_cell =
+            (volatile unsigned long long*)(base + g_b23_c_lock);
+        volatile unsigned long long* state_cell =
+            (volatile unsigned long long*)(base + g_b23_c_state);
+        volatile unsigned long long* srw_cell =
+            (volatile unsigned long long*)(base + g_b23_c_srw);
+        unsigned long long lv = *lock_cell;
+        unsigned long long sv = *state_cell;
+        unsigned long long rw = *srw_cell;
+        if ((lv != 0 && lv != 1) || (sv != 0 && sv != 1)) {
+            *lock_cell = 1;
+            *state_cell = 1;
+            if (rw & 1ull) {
+                *srw_cell = 0;   /* claimer не освободил — сбрасываем */
+                b23_out("[P.A.S.S.][PAGEMAP] B-2036: init захвачен и не "
+                        "завершён; state=1, SRWLock освобождён (был 0x");
+                {
+                    char buf[32];
+                    int n = _snprintf(buf, sizeof(buf) - 1, "%llx)\r\n", rw);
+                    buf[n >= 0 ? n : 0] = 0;
+                    b23_out(buf);
+                }
+            } else {
+                b23_out("[P.A.S.S.][PAGEMAP] B-2036: init-state был захвачен "
+                        "и не завершён — принудительно завершён (state=1)\r\n");
+            }
+        }
+    }
     b23_log_ll("  диагностика init: procinit-lock=", st1, "");
     b23_log_ll(" flag=", st2, "");
     b23_log_ll(" pmstate=", st3, "  (pmstate=1 при статической карте = init отказал и отравил state)\r\n");
@@ -394,5 +575,7 @@ void pass_b2023_pagemap_install(void) { }
 int  pass_b2023_probe_count(void) { return 0; }
 const char* pass_b2023_probe_tag(int i) { (void)i; return "?"; }
 unsigned long pass_b2023_probe_rva(int i) { (void)i; return 0; }
+void pass_b2023_threadfix(unsigned long long teb) { (void)teb; }
+int  pass_b2023_waitfix(unsigned long long addr) { (void)addr; return 0; }
 
 #endif /* WINDOWS */

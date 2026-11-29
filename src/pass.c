@@ -3,6 +3,7 @@
  * TLS, профилей, событий; сводная статистика при выходе.        */
 #include "pass.h"
 #include <stdlib.h>
+#include <windows.h>
 
 /* B-2022: прямой патч опций mimalloc в памяти bun (pass_b2022.c).
  * Вызывается СРАЗУ при разборе опций (см. parse_options) — клиент
@@ -17,6 +18,12 @@ extern void pass_b2022_mifix(const char *spec);
  * VA до ~132 ТиБ, субмапы on-demand). Ставится в dr_client_main
  * сразу после parse_options; -nopagemapfix отключает (бисекция). */
 extern void pass_b2023_pagemap_install(void);
+/* B-2036: обобщённый фикс дедлока Worker — завершить брошенный
+ * page-map init (TEB в claim-ячейке + SRWLock claim+8). */
+extern void pass_b2023_threadfix(unsigned long long teb);
+/* B-2036: перехват ожидания на брошенном init (из sc_pre SC 464);
+ * возвращает 1 = syscall отменить (уже завершён принудительно). */
+extern int pass_b2023_waitfix(unsigned long long wait_addr);
 
 /* B-2024: SPINWATCH (pass_b2024.c) — клиентский поток, раз в интервал
  * suspend всех потоков + dr_get_mcontext (app-PC уже переведён DR):
@@ -315,6 +322,13 @@ static void pass_thread_init(void *dc)
                        (unsigned long long)dr_get_thread_id(dc));
         }
     }
+    /* B-2036 (обобщённый фикс дедлока Worker): новый поток может
+     * заблокироваться навечно на брошенном page-map init. Ищем
+     * claim-ячейку (валидный TEB: self+0x18==адрес) рядом с брошенным
+     * SRWLock (+8, младший бит) и завершаем init ДО app-кода потока.
+     * TEB — интринсик NtCurrentTeb (gs:[0x30]); вызовы OpenThread в
+     * thread-init меняли поведение воркера (hang -> exit1) — убраны. */
+    pass_b2023_threadfix((unsigned long long)(uintptr_t)NtCurrentTeb());
 }
 
 static void pass_thread_exit(void *dc)

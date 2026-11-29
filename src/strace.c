@@ -679,8 +679,22 @@ static bool sc_pre(void *drcontext, int sysnum)
      * dr_fprintf — потоки убивались внутри clean call'ов с DR-локами →
      * дедлок экзита (HANG bun -e на CI §7.3, killed NtTerminateProcess(143)
      * не завершал процесс). Гейт здесь обязателен. */
-    if (!g_strace)
+    if (!g_strace) {
+        /* B-2036: перехват ожидания на брошенном page-map init —
+         * работает и БЕЗ -strace (дефолтные прогоны bun/opencode).
+         * NtWaitForAlertByThreadId (SC 464): если адрес = ячейка
+         * захваченного-и-брошенного init, завершаем init и отменяем
+         * syscall (результат 0 = «разбужен алертом») — ждущий
+         * пересматривает условие и продолжает. */
+        if (sysnum == 464) {
+            ptr_int_t wa = dr_syscall_get_param(drcontext, 0);
+            if (pass_b2023_waitfix((unsigned long long)wa)) {
+                dr_syscall_set_result(drcontext, 0);
+                return false;   /* syscall не исполнять */
+            }
+        }
         return true;
+    }
     a0 = dr_syscall_get_param(drcontext, 0);
     a1 = dr_syscall_get_param(drcontext, 1);
     a2 = dr_syscall_get_param(drcontext, 2);
