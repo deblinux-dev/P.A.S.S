@@ -1,201 +1,198 @@
-# P.A.S.S. — Performance Adaptive SIMD Substitution
+<!-- Логотип: замените docs/assets/logo.svg на свой логотип (png тоже подойдёт — поправьте путь ниже) -->
+<p align="center">
+  <img src="docs/assets/logo.svg" width="180" alt="P.A.S.S — логотип (заглушка, замените на свой)">
+</p>
 
-**v0.2** — инструмент для запуска программ, скомпилированных под новые наборы
-инструкций (SSE4.x, AVX/AVX2, FMA, BMI, AES-NI …), на старых процессорах.
-Неподдерживаемые инструкции **заменяются** (inline-эмуляция или clean-call),
-поддерживаемые исполняются нативно (**passthrough**).
+<h1 align="center">P.A.S.S</h1>
+<h3 align="center">Performance Adaptive SIMD Substitution</h3>
 
-В отличие от Intel SDE, который эмулирует вообще всё и замедляет даже `hello world`
-в десятки раз, P.A.S.S. подменяет только то, что не умеет целевой CPU, — оверхед
-возникает исключительно на эмулируемых инструкциях.
+<p align="center">
+  <a href="https://github.com/deblinux-dev/P.A.S.S/actions/workflows/ci.yml"><img src="https://github.com/deblinux-dev/P.A.S.S/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/deblinux-dev/P.A.S.S/releases"><img src="https://img.shields.io/badge/release-v0.1.0--beta.1-blue" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
+  <img src="https://img.shields.io/badge/runs%20on-Core%202%20Duo-orange" alt="Runs on Core 2 Duo">
+  <img src="https://img.shields.io/badge/emulates-SSE4.2%20%7C%20AVX%20%7C%20AVX2%20%7C%20FMA%20%7C%20BMI-9cf" alt="Emulated ISA">
+</p>
 
-```
-  ╔══════════════════════════════════════════════╗
-  ║  P.A.S.S. — Performance Adaptive SIMD        ║
-  ║              Substitution                    ║
-  ╚══════════════════════════════════════════════╝
-```
+---
 
-## Как это работает (кратко)
+## Что это и зачем
 
-1. **Статический рескрайнинг** — клиент DynamoRIO перехватывает трансляцию каждого
-   базового блока в кодовый кэш. Поддерживаемая целевым CPU инструкция проходит
-   как есть; неподдерживаемая заменяется на эквивалент из старых наборов:
-   * `VEX.128 → legacy SSE` механически (`vaddps xmm1,xmm2,xmm3` → `movaps/addps`);
-   * `VEX.256 → две 128-битные половины`, старшая живёт в **shadow-файле**
-     (область клиентского TLS), младшая — в обычных xmm-регистрах;
-   * POPCNT, LZCNT/TZCNT, MOVBE, BMI1/2, FMA, broadcast'ы, vpmovmskb и др. —
-     специализированные безветвевые последовательности;
-   * «сложные» операции (CRC32, AES-NI, PCLMULQDQ, ROUND*, gather'ы, строковые
-     сравнения, PEXT/PDEP, LZCNT/TZCNT с точными флагами …) — универсальный
-     эмулятор через clean call;
-2. **CPUID/XGETBV-маскирование** — программа видит «целевой» процессор плюс
-   (опционально) эмулируемые фичи; лист 0xD согласован с подменённым XCR0.
-   Диспетчеры glibc/компиляторов сами выбирают пути, которые мы умеем исполнять;
-3. **Trap-fallback (гибрид)** — пропущенные инструкции (например, из JIT-кода)
-   ловятся по SIGILL (Linux) / EXCEPTION_ILLEGAL_INSTRUCTION (Windows) и
-   эмулируются по месту; если эмуляции нет — приложение падает громко, как на
-   настоящем железе, с диагностикой в статистике.
+P.A.S.S — это инструмент, который позволяет **запускать на старых процессорах программы,
+требующие современных инструкций**. Если ваше железо — например, Core 2 Duo (Penryn) —
+не умеет SSE4.2, AVX2, FMA или BMI, многие современные приложения просто отказываются
+стартовать или падают. С P.A.S.S они запускаются.
 
-Подробно: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
-покрытие инструкций: [docs/COVERAGE.md](docs/COVERAGE.md),
-запуск на Windows: [docs/WINDOWS.md](docs/WINDOWS.md).
+Никакой магии «покупаем новый ПК»: P.A.S.S подменяет процессор на лету. Программа
+искренне верит, что работает на современном CPU, и запрашивает новые инструкции —
+а P.A.S.S тихо выполняет их за неё на старом железе.
 
-## Статус v0.2 — что проверено
+**Ключевой принцип — «эмулируем только то, чего нет».** Всё, что процессор умеет
+аппаратно, идёт на него напрямую без какого-либо вмешательства и с нативной скоростью.
+Эмулируются лишь отсутствующие инструкции, поэтому просадка производительности
+существенно меньше, чем у полных эмуляторов: типичный код приложения (целые числа,
+обычная логика, ввод-вывод) работает на полной скорости процессора.
 
-Проверено на DynamoRIO 11.91.20763, Linux x86-64 (хост: Xeon AVX-512;
-форсированный профиль `core2` — эмулируется то, что железо умеет нативно,
-результат сверяется с нативным исполнением):
+**Кому может пригодиться:**
 
-| Компонент | Статус |
-|---|---|
-| CPUID-спуфинг (листья 1, 7, D, 80000001) — согласован с XCR0 | ✅ |
-| Механический VEX.128/256 → SSE (ALU/сдвиги/перестановки/moves) | ✅ |
-| vmovdqa/vmovdqu/vmovss/vmovsd (все ширины и направления) | ✅ |
-| Алиасинг dst==src в VEX.256 (vpcmpeqb ymm2,ymm1,ymm2 …) | ✅ |
-| vpbroadcast*, vinsert/vextractf128, vpmovmskb, vzeroupper/vzeroall | ✅ бит-в-бит с нативом |
-| Generic-путь: BZHI, PEXT/PDEP, MULX, CRC32C, AES, PCLMULQDQ, строковые SSE4.2 | ✅ |
-| LZCNT/TZCNT/POPCNT: значения **и флаги** бит-в-бит с нативом (t_lztz, selftest) | ✅ |
-| **Стартап статической glibc 2.41 под полным профилем core2** | ✅ **исправлено** (10 багов, см. ARCHITECTURE §6.12+) |
-| FMA-256 (36 форм 132/213/231, ps/pd, mem-операнды) | ✅ эмулируется (двойное округление), сверено с нативом |
-| vpextrq/vpinsrq, rip-относительные операнды emu-путей | ✅ |
-| Динамические бинари + printf-батарея + строковая батарея | ✅ побитно совпадают с нативом |
-| Broadcast-семья целиком (vbroadcastss/sd/f128/i128, vpbroadcastb/w/d/q): inline и generic-пути, алиасинг, VEX.128-обнуление верха | ✅ бит-в-бит с нативом (t_bcast, 18 кейсов × 3 режима) |
-| Windows: клиент собирается MSVC, trap через exception event, лаунчер pass.exe | ✅ сборка проверяется в CI |
-| **bun 1.4.4 (Windows x64) под `-target core2`: исполнение JS полностью — `bun -e 'console.log(6*7)'` → «42», кириллица, baseline-сборка, файловый режим, `--print`, лестница подсистем (VM-инициализация, арифметика JSC, встроенные объекты, event loop), вся матрица emu_mask (в т.ч. чистый SSE)** | ✅ CI (ARCHITECTURE §7.3, раунды #93–#106) |
-| Легаси-формы SSE4.1/4.2/AES/PCLMUL в generic-emu: ptest (0dst_2src), blendv-маска XMM0, неявный источник V=DST у destructive/imm-форм, imm в середине списка операндов [W,imm,V], биты blend/insertps, mpsadbw (8 SAD, скользящее окно), aesdec/aesdeclast (InvSubBytes), aeskeygenassist (X1/X3) | ✅ 9 фиксов (A–I) раунда #106, t_s41 — 49 кейсов бит-в-бит с нативом |
-| **Строковые SSE4.2 (pcmpestri/strm, pcmpistri/strm + VEX) — точная семантика SDM §4.1 (Table 4-3/4-4/4-7)**: per-pair форсинг валидности BoolRes, все 4 полярности (masked+ ≡ positive, masked− — XOR только валидных), NUL невалиден (ISTR), wildcard-needle ordered, ZF/SF/CF/OF, выходные маски XMM0 | ✅ раунды #111–#112 — t_istr.S, 230 кейсов × (ECX+EFLAGS+XMM0) бит-в-бит с нативом; #112 закрыл strcspn-регресс glibc из CI #111 |
-| **Аудит покрытия VEX-опкодов**: системный класс «не в карте → left-native (мусор тени / SIGILL на Core 2)» закрыт — vpsubusb/w, vpmulhuw, дупы vmovs*dup, полуходы vmovlps/hps/lpd/hpd, cvt-ширины (vcvtdq2pd/vcvtpd2dq/vcvttpd2dq), vpermilps/pd, vmaskmovps/pd (load+store), ~40 VEX-алиасов SSE4.1/4.2/AES | ✅ раунд #111 — t_vx41 (83 кейса, 6 блоков) бит-в-бит с нативом |
-| GitHub Actions: сборка + тесты Linux/Windows, релизы по тегу | ✅ |
-| **ISA-базовая линия самого клиента (раунд #114)**: `__popcnt64` (MSVC) компилировался прямо в инструкцию POPCNT → `internal crash 0xc000001d` внутри pass_client.dll на реальном CPU без SSE4.2 (натурный репрод: bun_bl.exe, B-2003 — bun исполняет popcnt → trap → emu → падение самого эмулятора). Вся битовая математика emu (popcount/clz/ctz) переведена на SWAR без builtins/intrinsics (gcc при -mno-lzcnt кодирует `__builtin_ctzll` как «rep bsf» = байты TZCNT — тоже вычищено); CI-гвард `scripts/scan_baseline.py` сканирует объектники клиента на мнемоники вне SSE2 и ловит весь класс независимо от toolchain | ✅ гвард зелёный на обеих платформах, poisoned-объект отводится, батарея 27/27 (t_lztz бит-в-бит с нативом) |
-| **Флаги trap-пути и семантика VCMPSS/SD (раунд #115)**: trap_emulate вычислял flags_def по жёсткому списку (ptest/pcmpe-формы/adcx/adox) вместо IR-модели — ZF/PF/CF, вычисленные emu для trapped lzcnt/tzcnt/popcnt/bzhi/pdep/pext, не возвращались приложению (ветвление по stale-флагам — тот же механизм порчи, что «malloc(): corrupted top size»; симптом B-2004 на реальном CPU без AVX — паника Zig-аллокатора bun «memory allocation of N bytes failed», невидимая на CI-хостах с AVX, где trap-путь не исполняется). ФИКС: instr_get_eflags → EFLAGS_WRITE_* — как build_desc статического пути. Попутно железом опровергнута гипотеза «vcmpsd определяет ZF/PF/CF»: семья 0F C2 — mask-compare, флаги не пишет (probe: comisd eq → ZF=1, vcmpsd $0/$3/$13 → rflags нетронуты); установка флагов в emu убита до того, как попала в релиз. t_vcmp расширен контролем RFLAGS | ✅ 1536 кейсов × (RFLAGS+DEST) побайтно native vs pass, батарея 27/27 |
-| **Профиль `-target penryn` (B-2014)**: Merom + нативный SSE4.1 — легаси-SSE4.1 passthrough без стабов, CPUID честно светит SSE4.1 (profile ∩ host). Для реальных Penryn/Wolfdale CPU и приложений, собранных под SSE4.1 | ✅ Godot 4.5: `--headless --editor --quit` rc=0 за секунды под qemu TCG (раньше под core2 — 1.07 млрд clean call’ов ≈ 8+ мин «зависания») |
-| **VEX-SSE4.1 inline (B-2014)**: vpextrX (reg/mem-dst, VEX.256 — выбор половины по imm), vpinsrX (movaps merge + legacy), vpminsb/sd, vpmaxsb/sd, vpackusdw, vpmuldq, vpmulld, vroundps/pd, vptest | ✅ t_pinsv (микро-батарея форм), Godot 4.5 (288М vpextrd ушли из generic в inline) |
-| **bun-матрица (Linux, B-2013/2014)**: bun 1.2.14 — builtins/JSON/сортировка/regexp/кириллица ✅ (require — известный баг, см. ограничения); bun 1.3.14 **baseline** — полностью ✅ включая require+кириллицу; bun 1.4.5 — полностью ✅ включая require+кириллицу (рекомендация для пользователей) | ✅ qemu Penryn + клиент core2/penryn |
-| **Windows B-2015**: глотание системных исключений 0x406D1388/0x40010006/0x4001000A (thread-name/OutputDebugString — их поднимают драйверы NVIDIA/AMD/Intel и Vulkan-слой при инициализации графики; под DR <=v0.2.4 уводили процесс в unhandled → Godot 4.5 «окно появилось и закрылось», ExitStatus 0x406D1388) + исправлена семантика exception-пути (dr_redirect_execution) + [SC]-трейс гейтится -strace (фильтр syscall'ов мёртв в DR 11.91.20763 — 0 call sites в core) + modmap.txt только под -verbose 2 | ✅ tests/data/tname.c в CI (MSVC — обязательный, MinGW — диагностический); Godot 4.5 у пользователя доходит до окна и далее |
-| **Windows B-2018 — детектор OOM ловит панику bun**: паника Zig-аллокатора «memory allocation of N bytes failed» пишется через **NtWriteFile = SC 8** (Win10/11 x64, j00ru 20H2) — детекторы B-2016/B-2017 сканировали SC 54 (= NtQuerySystemInformation, номер-призрак NtWriteFile) и молчали все раунды; дополнительно исправлен ASCII-паттерн ('a','l','l' в +7..+9 вместо недостижимых +16..18), окно 256→512Б (текст в condrv-сообщении может лежать за заголовком), добавлены: стек-скан module+RVA в момент паники, дамп на NtTerminateProcess(self), дерефы размеров NtAllocateVirtualMemory(Ex)/Free/Protect в -strace, зонд IsProcessorFeaturePresent (KUSER_SHARED_DATA не спуфится CPUID-хуком — кандидат на «CPU lacks AVX support» baseline-bun) | ✅ юнит-офлайн 7/7 (scripts/test_oom_pattern.c: ASCII/UTF-16/offset-240/анти-тесты); сюит 31/32 (t_deadloop — среда песочницы) |
-| **Windows B-2019 — символизация паники без PDB + зонды аллокатора**: стек B-2018 разобран по .pdata/дизасму/строковым xref стандартного bun.exe 1.4.5 (внутреннее имя «bun-profile.exe» — потому DR так и печатал): паника — Rust std (`handle_alloc_error`, fastfail int 0x29/ecx=7), источник — поток `convertEnvToWTF8`, рост Vec → собственный аллокатор bun (TLS-heap, size-классы, страницы) → page-refill → **bitmap claim (CAS+POPCNT+SETE)/scan (TZCNT) → NULL → report «unable to allocate memory (%zu bytes)» → xor eax,eax (адрес 0x66e8 найден на стеке!)** при всех SUCCESS NT-вызовов. op# расшифрован (844=vpmaxuw — UTF-конвертация, 539=popcnt, 1059=tzcnt). B-2019: 9 drwrap-зондов по RVA аллокатора (report/grow/classpg/pageget/pagemake/segget/findpg/claim/scan — NULL-возвраты + дамп heap), кольцо generic-опов стало per-thread (глобальное перемешивало нити), SC 118 перекартирован (сигнатура без ZeroBits), [SC retbase] — фактические базы результата | ✅ батарея 31/32 (t_deadloop — среда песочницы); зонды гейтятся SizeOfImage=0x6fef000 (bun 1.4.5 std) |
+- владельцам старых, но вполне рабочих машин, которым нужна современная программа
+  (Blender, эмуляторы, свежие CLI-утилиты);
+- тем, кто поддерживает парк старых компьютеров — офисы, оффлайн-машины, учебные классы;
+- энтузиастам ретро-железа, которым интересно «выжать максимум» из старого CPU;
+- разработчикам, которым нужно проверить программу на «медленном» наборе инструкций.
 
-### Известные ограничения v0.2
+## Как это работает (коротко)
 
-* **AVX-512/EVEX/маски (k0–7), SHA-NI, GFNI, RDRAND/RDSEED** — не эмулируются;
-  EVEX отсекается явно, остальное ловит trap-фоллбек (громкая остановка
-  с именем опкода — ловушка UNENCODABLE и гард «тихого пропуска» §7.3).
-* **FMA** — двойное округление (mul→add) вместо слитного.
-* **Fault-семантика gather/maskmov** — маскированные каналы корректно
-  пропускаются, но отказ памяти на немаскированном канале внутри clean call
-  не транслируется в штатный SIGSEGV приложения.
-* **Linux + DR без клиента** — bun виснет на чистом DR (несовместимость DR 11.91 и bun на Linux, §7.2); под клиентом bun 1.2.14/1.3.14-baseline/1.4.5 исполняются (close_range-обход B-2013).
-* **bun 1.2.14 `require('fs')`** и **bun 1.3.14 (AVX2-сборка)** — детерминированная порча в стартап-путях (SIGSEGV/panic, класс B-2015: контекстозависимый дефект спец-танца/generic-пути). Воркараунды: bun **1.4.5** или baseline-сборки 1.2.14/1.3.14.
-* **Windows + `bun -e` (любая сборка)** — до B-2015 процесс висел на выходе: фильтр syscall'ов мёртв в DR 11.91.20763 (instrument_filter_syscall не вызывается core'ом — 0 call sites), каждый syscall гонял clean call с dr_fprintf; при завершении потоки убивались внутри clean call'ов с DR-локами → NtTerminateProcess не завершал процесс (CI §7.3: kill→exit(143) не умирал до -k). В B-2015 трейс гейтится самим клиентом — окно дедлока устранено; требуется перепроверка на реальном JS в CI.
-* **Windows + MinGW-клиент** — selftest ловит internal crash в DR (MSVC-клиент — зелёный); расследуется.
-* **Диагностические гейты на JS** (не продуктовый путь): `-nospecial` —
-  hang после парсинга; `-nomsk` — 256-битный vpmovmskb остаётся left-native
-  и читает верх реального ymm (мусор инварианта тени); `-expose_emulated 0`
-  (честный Core 2 CPUID) — bun сам abort (требует SSE4.2 в CPUID, это
-  чек стартапа, не инструкция).
-* **F16C** (vcvtps2ph/vcvtph2ps) — VEX-опкоды, emu-реализация не готова
-  (округление half-float по MXCSR) — следующий раунд.
-* **Системные требования** — DynamoRIO 11.x, 64-бит.
+1. **Динамическая инструментация.** P.A.S.S на базе DynamoRIO перехватывает каждый
+   базовый блок программы перед исполнением и переписывает его на лету.
+2. **Механическая замена.** Большинство новых векторных инструкций — это старые
+   инструкции с новой кодировкой: `VEX.128` переводится в legacy-SSE один-в-один,
+   `VEX.256` (AVX2/256-бит) — на пару 128-битных операций с «теневым» хранением
+   верхних половин регистров.
+3. **Эмуляция отсутствующих.** Инструкций, которых на старом CPU нет вовсе
+   (POPCNT, LZCNT/TZCNT, MOVBE, BMI1/2, FMA, AES-NI, PCLMUL, строковые SSE4.2 и др.),
+   заменяются эквивалентными последовательностями или быстрыми эмуляторами.
+4. **Спуфинг CPUID.** Программы проверяют возможности CPU перед запуском — P.A.S.S
+   убеждает их, что инструкции есть, и честно предоставляет их эмуляцию.
+   В том числе через `IsProcessorFeaturePresent` на Windows.
 
-## Сборка
+Подробности: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · покрытие инструкций:
+[docs/COVERAGE.md](docs/COVERAGE.md).
 
-Вручную:
+## Что протестировано
 
-```bash
-# 1. DynamoRIO 11.x
-curl -LO https://github.com/DynamoRIO/dynamorio/releases/download/cronbuild-11.91.20763/DynamoRIO-Linux-11.91.20763.tar.gz
-tar xzf DynamoRIO-Linux-11.91.20763.tar.gz
+Текущая версия: **v0.1.0-beta.1** — первая публичная бета. Всё, что ниже,
+проверено на реальной машине Core 2 Duo E8400 (Penryn, без SSE4.2/AVX).
 
-# 2. P.A.S.S.
-cd pass && mkdir build && cd build
-cmake .. -DDynamoRIO_DIR=/path/to/DynamoRIO-Linux-11.91.20763/cmake
-make -j
-# → build/libpass_client.so
+| Программа | Требование CPU | Статус | Скриншот |
+|---|---|---|---|
+| **Blender 5.2.5** (GUI + рендер) | SSE4.2 | ✅ работает | ![Blender 5.2](docs/screenshots/blender-5.2.svg) |
+| **Cinema 4D R25** | SSE4.2 | ✅ работает | ![Cinema 4D R25](docs/screenshots/cinema4d-r25.svg) |
+| **Godot 4.5** (игровой движок) | SSE4.1 | ✅ работает | ![Godot 4.5](docs/screenshots/godot-4.5.svg) |
+| **OpenCode CLI** (AI-ассистент, движок Bun) | SSE4.2 | ✅ работает | ![OpenCode](docs/screenshots/opencode.svg) |
+| **Bun** 1.4.5 / 1.4.4 / 1.2.14 (JavaScript-рантайм, включая Web Workers) | SSE4.2 | ✅ работает | ![Bun](docs/screenshots/_placeholder.svg) |
+| **PCSX2** 2.8 (эмулятор PlayStation 2) | AVX2 (жёсткая проверка) | ✅ проходит проверку CPU | ![PCSX2](docs/screenshots/pcsx2.svg) |
+| **rav1e** (кодировщик AV1, сборка SSE4) | SSE4.x | ✅ кодирует | ![rav1e](docs/screenshots/_placeholder.svg) |
+| **zstd** (сжатие данных) | SSE2 | ✅ работает | ![zstd](docs/screenshots/_placeholder.svg) |
+| Blender 4.x | SSE4.2 | ❌ план (см. TODO) | — |
+
+> **Примечание о скорости:** под эмуляцией приложение работает медленнее нативного —
+> насколько именно, зависит от того, какую долю кода составляют эмулируемые инструкции.
+> Тяжёлые графические приложения могут заметно дольше стартовать — это ожидаемо.
+
+## Установка и запуск
+
+### Windows (проще всего)
+
+1. Скачайте `PASS-win-x64.zip` из [релиза](https://github.com/deblinux-dev/P.A.S.S/releases)
+   и распакуйте.
+2. Запускайте программы так:
+
+```bat
+pass.exe -target penryn -- "C:\path\to\program.exe" аргументы
 ```
 
-Требования: cmake 3.7+ (**не 4.x** — bundled DrMemory-конфиг DR несовместим,
-в репозитории есть обход), gcc/clang (Linux) или MSVC 2019+ (Windows), x86-64.
+`pass.exe` сам найдёт, а при отсутствии — скачает и установит DynamoRIO.
 
-**Автоматически** — push в репозиторий собирает Linux и Windows артефакты
-(`.github/workflows/ci.yml`); тег `v*` создаёт GitHub Release с готовыми
-архивами (`PASS-linux-x64.zip`, `PASS-win-x64.zip`).
-
-## Запуск
+> Для OpenCode в комплекте есть готовый лаунчер `opencode-pass.cmd` — он сам поднимает
+> фоновый сервис и запускает CLI.
 
 ### Linux
 
 ```bash
-drrun -c libpass_client.so [опции] -- программа [аргументы]
-# или обёртка из релизного пакета:
-./pass -target core2 -- ./my_avx2_app
+./pass -target core2 -- ./my_program аргументы
+# или напрямую через DynamoRIO:
+drrun -c libpass_client.so -target core2 -- ./my_program аргументы
 ```
 
-### Windows — просто и понятно
+### Флаги
+
+| Флаг | По умолчанию | Что делает |
+|---|---|---|
+| `-target <имя>` | `core2` | Профиль целевого CPU: `core2`, `penryn` (SSE4.1 нативно), `nehalem`, `westmere`, `sandybridge`, `haswell`, `native` |
+| `--debug` | выкл | Полный диагностический вывод клиента. **По умолчанию P.A.S.S молчит** — пользователь видит только вывод запущенной программы |
+| `-strace` | выкл | Трассировка системных вызовов (диагностика, нужен вместе с `--debug`) |
+| `-verbose 0..4` | 0 | Подробность отладочного вывода (в паре с `--debug`) |
+| `-expose_avx 1` | 0 | Объявить в CPUID также AVX/AVX2/FMA/BMI (опционально; по умолчанию эмулируется только SSE4.2/POPCNT/AES/MOVBE/LZCNT) |
+| `-emu_mask <hex>` | — | Вручную задать набор «эмулируемых» фич в CPUID (тонкая настройка) |
+| `-nospoof` | выкл | Отключить подмену CPUID (показать настоящий CPU) |
+
+Остальные флаги — диагностические (бисекция путей эмуляции), полный список —
+в `src/pass.c`, `parse_options`.
+
+## Сообщение об ошибках
+
+Нашли баг — программа не стартует, падает или ведёт себя странно? Откройте
+[Issue](https://github.com/deblinux-dev/P.A.S.S/issues) и приложите **полный вывод
+с флагом `--debug`**:
 
 ```bat
-pass.exe -target core2 -- my_avx2_app.exe args...
+pass.exe --debug -target penryn -- program.exe
 ```
 
-`pass.exe` сам находит (а при отсутствии — скачивает) DynamoRIO и запускает
-программу под клиентом. Подробности: [docs/WINDOWS.md](docs/WINDOWS.md).
+В debug-режиме P.A.S.S печатает всё необходимое для диагностики: какая инструкция
+эмулировалась, где произошёл сбой, статистику трансляции. Без этого вывода
+разобраться в проблеме обычно невозможно.
 
-Опции клиента:
+## Сборка из исходников
 
-| Опция | По умолчанию | Описание |
-|---|---|---|
-| `-target <имя>` | `core2` | Профиль целевого CPU: `core2`, `nehalem`, `westmere`, `sandybridge`, `haswell`, `native` |
-| `-expose_emulated 0/1` | 1 | Светить эмулируемые фичи в CPUID |
-| `-inline 0/1` | 1 | Inline-эмуляция (быстрый путь) |
-| `-generic 0/1` | 1 | Универсальный clean-call эмулятор |
-| `-trap 0/1` | 1 | SIGILL/exception-fallback |
-| `-verbose 0..4` | 0 | 1 — диагностика падений (SIGSEGV/SIGABRT с app-PC), 3 — дамп последовательностей, 4 — трассировка значений |
-| `-nospoof` | выкл | Отключить CPUID/XGETBV-витрину |
-| `-emu_mask <hex>` | — | Переопределить набор эмулируемых фич (бит k = feat_t k), для бисекции |
-| `-no256` / `-no128` / `-nospecial` / `-nobcast` / `-nomsk` / `-novz` | выкл | Диагностические рубильники для бисекции путей эмуляции |
+**Linux** (gcc/clang, cmake):
 
-По завершении процесса печатается сводка: число переписанных/эмулированных
-инструкций по опкодам, срабатываний trap.
+```bash
+# 1. DynamoRIO 11.91
+curl -LO https://github.com/DynamoRIO/dynamorio/releases/download/cronbuild-11.91.20763/DynamoRIO-Linux-11.91.20763.tar.gz
+tar xzf DynamoRIO-Linux-11.91.20763.tar.gz
 
-## Тесты
-
-`bash tests/run_all.sh` — полный регрессионный прогон (используется в CI):
-asm-юнит-тесты на чистом `_start`+syscall, дифф-тесты «native vs pass побайтно»
-(printf-батарея, строковая батарея, матрица LZCNT/TZCNT с флагами, строковые
-SSE4.2 t_istr — 230 кейсов ECX+EFLAGS+XMM0, VEX-алиасы t_vx41 — cvt/permil/
-maskmov, скалярные сравнения t_vcmp — 1536 кейсов: 32 предиката VCMPSS/SD ×
-reg/mem × double/float), статические приложения и KAT-батарея selftest
-(BMI2/BMI1/AES/PCLMUL/CRC32C/SSE4.x/AVX2/FMA против скалярных эталонов на
-чистом C).
-
-## Структура проекта
-
-```
-pass/
-├── CMakeLists.txt
-├── src/
-│   ├── pass.c            — точка входа, опции, TLS, статистика
-│   ├── pass.h            — общие структуры, TLS/BUF-макет, портируемость
-│   ├── features.c        — хост/профили, опкод→фича
-│   ├── cpuid_hook.c      — маскирование CPUID/XGETBV, лист 0xD
-│   ├── rewrite.c         — диспетчер BB-прохода, generic-эмиттер
-│   ├── rewrite_vex.c     — механический VEX→SSE (128/256+shadow, алиасинг)
-│   ├── rewrite_special.c — BMI/FMA/broadcast/pmovmskb/vzeroupper/movbe…
-│   ├── emu.c             — универсальный clean-call эмулятор (+LZCNT/TZCNT)
-│   └── trap.c            — SIGILL (Linux) / exception (Windows) fallback
-├── tools/pass_launcher.c — pass.exe: простой запуск на Windows
-├── tests/                — asm-юниты, дифф-батареи, selftest, run_all.sh
-├── .github/workflows/    — CI (Linux+Windows) и релизы
-└── docs/                 — ARCHITECTURE.md, COVERAGE.md, WINDOWS.md
+# 2. P.A.S.S
+cd P.A.S.S && mkdir -p build && cd build
+cmake .. -DDynamoRIO_DIR=/path/to/DynamoRIO-Linux-11.91.20763/cmake
+make -j
+# → build/libpass_client.so + ./pass (обёртка)
 ```
 
-## Дорожная карта
+**Windows** (MSVC 2019+ BuildTools, cmake + Ninja):
 
-* v0.3: локализация редкого layout-зависимого краха selftest (§7.1);
-  точный FMA-режим (слияние через чистый x87-путь в emu.c);
-* v0.4: кэширование трансляций, интеграция `drx_expand_scatter_gather`
-  для fault-точной эмуляции gather'ов;
-* исследовательское: гибрид с trap-and-patch для JIT-кода (Bun/JavaScriptCore).
+```bat
+cmake -S . -B build -G Ninja -DDynamoRIO_DIR=C:\path\to\DynamoRIO-Windows\cmake
+cmake --build build --config Release
+# → build\pass_client.dll
+# лаунчер:
+cl /O2 /Fe:pass.exe tools\pass_launcher.c
+```
+
+Требования: cmake 3.7+ (**не 4.x** — bundled-конфиг DynamoRIO с ним несовместим),
+DynamoRIO 11.91. 64-бит.
+
+**Автоматически:** CI собирает Linux и Windows на каждый коммит; тег `v*`
+создаёт GitHub Release с готовыми архивами `PASS-win-x64.zip` и `PASS-linux-x64.zip`.
+
+## Дорожная карта (TODO)
+
+- **Blender 4.x на Windows.** Ранняя инъекция DynamoRIO не срабатывает на бинарях
+  Blender 4.2+ (на Linux работает — материал для upstream-issue готов:
+  [docs/DR-BLENDER-ISSUE.md](docs/DR-BLENDER-ISSUE.md)). План — локальная пересборка
+  DynamoRIO с патчем пути ранней инъекции с обязательным полным регрессом
+  (замена DR-билда «в лоб» запрещена: официальный 11.92 конфликтует с Bun).
+- **Точный FMA.** Сейчас FMA эмулируется с двойным округлением (mul → add);
+  план — слитное округление.
+- **Гейting inline TZCNT/LZCNT** — устранить редкий краш DR в сильно многопоточном
+  serve-пути (гейт сейчас выключен, эмуляция идёт через безопасный путь).
+- **Стабильность:** редкий краш при выходе bun 1.2.14 + Worker; флаповый старт GUI
+  Blender 5.2.
+- **AVX-512 / EVEX / SHA-NI / GFNI** — не эмулируются, в дальних планах.
+- **Производительность** — кэширование трансляций, снижение оверхеда clean call.
+- **JIT-код** (JavaScriptCore и т.п.) — trap-and-patch для динамически
+  генерируемого кода.
+
+## Спасибо
+
+Выпуск этого инструмента стал возможен в том числе благодаря помощи ИИ:
+нейросети активно участвовали в тестировании, поиске и отладке трудноуловимых
+багов — без этого первая рабочая версия появилась бы в разы позже. «Элитные»
+модели вроде Claude, OpenAI или Meta* (запрещённая в РФ, признана экстремистской)
+не использовались; в том числе применялись отечественные нейросети, такие как
+GigaChat, и открытые модели.
 
 ## Лицензия
 

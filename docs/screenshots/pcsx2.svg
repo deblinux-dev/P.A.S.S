@@ -1,0 +1,8 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200" viewBox="0 0 320 200">
+  <!-- Р—РђР“Р›РЈРЁРљРђ РЎРљР РРќРЁРћРўРђ: Р·Р°РјРµРЅРёС‚Рµ С„Р°Р№Р» РЅР° СЂРµР°Р»СЊРЅС‹Р№ СЃРєСЂРёРЅС€РѕС‚ РїСЂРѕРіСЂР°РјРјС‹ -->
+  <rect width="320" height="200" rx="10" fill="#2d3748"/>
+  <rect x="1" y="1" width="318" height="198" rx="9" fill="none" stroke="#4a5568" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="160" y="95" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="bold" fill="#e2e8f0" text-anchor="middle">pcsx2</text>
+  <text x="160" y="122" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#a0aec0" text-anchor="middle">СЃРєСЂРёРЅС€РѕС‚ РїРѕСЏРІРёС‚СЃСЏ Р·РґРµСЃСЊ</text>
+</svg>
+

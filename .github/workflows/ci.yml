@@ -698,6 +698,7 @@ jobs:
     needs: [linux, windows]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: PASS-linux-x64
@@ -710,4 +711,5 @@ jobs:
           files: |
             PASS-linux-x64.zip
             PASS-win-x64.zip
-          generate_release_notes: true
+          body_path: .github/RELEASE_BODY.md
+          prerelease: ${{ contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
