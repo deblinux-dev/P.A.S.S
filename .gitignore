@@ -9,6 +9,7 @@ bin-linux/
 *.lib
 *.exp
 *.pdb
+*.i
 
 # локальные загрузки DynamoRIO
 dynamorio/

@@ -57,6 +57,13 @@ use_DynamoRIO_extension(miniclient_dm drmgr)
 add_library(miniclient_raw SHARED tests/data/miniclient_raw.c)
 configure_DynamoRIO_client(miniclient_raw)
 
+# B-2040: TNP-рантайм (trap-and-patch, БЕЗ DynamoRIO) — второй режим
+add_library(pass_tnp SHARED src/pass_tnp.c)
+target_link_libraries(pass_tnp PRIVATE kernel32 user32)
+if(MSVC)
+    target_compile_options(pass_tnp PRIVATE /O2 /GS-)
+endif()
+
 target_include_directories(pass_client PRIVATE src)
 
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")

@@ -222,12 +222,35 @@ static bool download_dr(char *drrun, size_t dcap, char *root, size_t rcap)
     return false;
 }
 
+/* B-2040: инжект pass_tnp.dll в suspended-процесс (режим TNP) */
+static BOOL pass_tnp_inject(HANDLE hproc, const char *dllpath)
+{
+    SIZE_T len = strlen(dllpath) + 1;
+    LPVOID rem = VirtualAllocEx(hproc, NULL, len, MEM_COMMIT, PAGE_READWRITE);
+    if (rem == NULL) return FALSE;
+    if (!WriteProcessMemory(hproc, rem, dllpath, len, NULL)) {
+        VirtualFreeEx(hproc, rem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    LPTHREAD_START_ROUTINE load = (LPTHREAD_START_ROUTINE)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "LoadLibraryA");
+    HANDLE th = CreateRemoteThread(hproc, NULL, 0, load, rem, 0, NULL);
+    if (th == NULL) {
+        VirtualFreeEx(hproc, rem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    WaitForSingleObject(th, 10000);
+    CloseHandle(th);
+    VirtualFreeEx(hproc, rem, 0, MEM_RELEASE);
+    return TRUE;
+}
 int main(int argc, char **argv)
 {
     char drrun[MAX_PATH * 2], client[MAX_PATH * 2], dir[MAX_PATH];
     char cmdline[32768], root[MAX_PATH * 2];
     char user_root[MAX_PATH * 2] = "";
     const char *target = "core2";
+    const char *mode = "dr";    /* B-2040: dr | tnp */
     bool allow_download = true;
     int app_argc0 = argc;              /* индекс первого аргумента приложения */
     size_t len;
@@ -247,6 +270,9 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--") == 0) { app_argc0 = i + 1; break; }
         if (strcmp(argv[i], "-target") == 0 && i + 1 < argc) {
             target = argv[++i];
+        } else if (strcmp(argv[i], "-mode") == 0 && i + 1 < argc) {
+            /* B-2040: режим работы: dr (по умолчанию) | tnp */
+            mode = argv[++i];
         } else if (strcmp(argv[i], "-root") == 0 && i + 1 < argc) {
             strncpy(user_root, argv[++i], sizeof(user_root) - 1);
             user_root[sizeof(user_root) - 1] = 0;
@@ -269,7 +295,7 @@ int main(int argc, char **argv)
                 "  --debug         полный диагностический вывод клиента\n"
                 "                  (по умолчанию PASS молчит: только вывод\n"
                 "                   самого приложения)\n"
-                "  -no-download    не скачивать DynamoRIO автоматически\n"
+                "  -mode <режим>   dr (по умолчанию, полная эмуляция через DynamoRIO)\n"                 "                  | tnp — trap-and-patch: код исполняется нативно,\n"                 "                  нетиповые инструкции ловятся и латаются на месте;\n"                 "                  для JIT-тяжёлых приложений (OpenCode, Bun) —\n"                 "                  в разы быстрее DR-режима (экспериментально)\n"\n"  -no-download    не скачивать DynamoRIO автоматически\n"
                 "  -h              эта справка\n\n"
                 "Остальные -ключи передаются клиенту P.A.S.S. без изменений.\n");
             return 0;
@@ -279,6 +305,47 @@ int main(int argc, char **argv)
     (void)target;   /* используется в цикле ниже как клиентская опция */
     if (app_argc0 >= argc)
         fail("не указана программа: pass.exe [ключи] -- program.exe [args]");
+
+    /* ── B-2040: режим TNP (trap-and-patch, без DynamoRIO) ── */
+    if (strcmp(mode, "tnp") == 0) {
+        char tnpdll[MAX_PATH];
+        _snprintf(tnpdll, sizeof(tnpdll) - 1, "%s\\pass_tnp.dll", dir);
+        tnpdll[sizeof(tnpdll) - 1] = 0;
+        if (!file_exists(tnpdll))
+            fail("pass_tnp.dll не найден рядом с pass.exe (режим -mode tnp)");
+
+        size_t cl = 0;
+        for (i = app_argc0; i < argc; i++)
+            cl += (size_t)_snprintf(NULL, 0, "\"%s\" ", argv[i]);
+        char *appcmd = (char *)HeapAlloc(GetProcessHeap(), 0, cl + 2);
+        if (appcmd == NULL) fail("нет памяти");
+        appcmd[0] = 0;
+        for (i = app_argc0; i < argc; i++) {
+            int wr = _snprintf(appcmd + strlen(appcmd),
+                               cl + 1 - strlen(appcmd),
+                               "\"%s\" ", argv[i]);
+            (void)wr;
+        }
+        /* приложение создаётся suspended, TNP инжектится, потом resume */
+        STARTUPINFOA si2; PROCESS_INFORMATION pi2;
+        memset(&si2, 0, sizeof(si2)); si2.cb = sizeof(si2);
+        memset(&pi2, 0, sizeof(pi2));
+        if (!CreateProcessA(NULL, appcmd, NULL, NULL, TRUE,
+                            CREATE_SUSPENDED, NULL, NULL, &si2, &pi2))
+            fail("не удалось запустить приложение (TNP)");
+        if (!pass_tnp_inject(pi2.hProcess, tnpdll))
+            fail("инжект pass_tnp.dll не удался");
+        ResumeThread(pi2.hThread);
+        CloseHandle(pi2.hThread);
+        WaitForSingleObject(pi2.hProcess, INFINITE);
+        if (!GetExitCodeProcess(pi2.hProcess, &code)) code = 1;
+        CloseHandle(pi2.hProcess);
+        HeapFree(GetProcessHeap(), 0, appcmd);
+        return (int)code;
+    }
+    if (strcmp(mode, "dr") != 0)
+        fail("неизвестный -mode: используйте dr (по умолчанию) или tnp");
+
     if (!file_exists(client))
         fail("pass_client.dll не найден рядом с pass.exe");
 
