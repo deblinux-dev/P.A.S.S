@@ -64,8 +64,10 @@ jobs:
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
                 -DDynamoRIO_DIR="$PWD/dynamorio/cmake"
-          cmake --build build --parallel "$(nproc)"
-          ls -l build/libpass_client.so
+          cmake --build build --parallel "$(nproc)" 2>&1 | tee build.log
+          # хвост ошибок — в step summary (публично читается без auth)
+          grep -iE "error|Error|undefined reference" build.log | tail -40 >> "$GITHUB_STEP_SUMMARY" || true
+          exit ${PIPESTATUS[0]}
 
       - name: Guard — клиент без инструкций вне SSE2-базовой линии
         # раунд #114: __popcnt64 (MSVC) компилировался в POPCNT → #UD
