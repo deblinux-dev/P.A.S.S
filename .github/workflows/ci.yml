@@ -84,7 +84,8 @@ jobs:
         run: |
           set -e
           : > guard_disasm.txt
-          for o in build/CMakeFiles/pass_client.dir/src/*.o; do
+          for o in build/CMakeFiles/pass_client.dir/src/*.o \
+                   build/CMakeFiles/tnp_linux.dir/src/*.o; do
             echo "=== $o" >> guard_disasm.txt
             objdump -d "$o" >> guard_disasm.txt
           done
@@ -93,6 +94,12 @@ jobs:
       - name: Regression tests (tests/run_all.sh)
         run: |
           bash tests/run_all.sh "$PWD/build/libpass_client.so" "$PWD/dynamorio/bin64/drrun"
+
+      - name: TNP tests (tests/run_tnp.sh — режим trap-and-patch)
+        # B-2040+: KAT ядра против железа, E2E (ловушки+стабы),
+        # спуф CPUID, ud2-проба, smoke бенчмарка
+        run: |
+          bash tests/run_tnp.sh
 
       - name: Package PASS-linux-x64.zip
         run: |

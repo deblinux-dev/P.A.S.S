@@ -57,11 +57,31 @@ use_DynamoRIO_extension(miniclient_dm drmgr)
 add_library(miniclient_raw SHARED tests/data/miniclient_raw.c)
 configure_DynamoRIO_client(miniclient_raw)
 
-# B-2040: TNP-рантайм (trap-and-patch, БЕЗ DynamoRIO) — второй режим
-add_library(pass_tnp SHARED src/pass_tnp.c)
+# B-2040: TNP-рантайм (trap-and-patch, БЕЗ DynamoRIO) — второй режим.
+# Ядро tnp_core/tnp_stub — портативное; ОС-оболочки:
+#   Windows: pass_tnp.dll (VEH+инжект)  — только Windows
+#   Linux:   libtnp_linux.so (LD_PRELOAD-риг) — только Linux
+if(WIN32)
+add_library(pass_tnp SHARED src/pass_tnp.c src/tnp_core.c src/tnp_stub.c)
+target_include_directories(pass_tnp PRIVATE src)
 target_link_libraries(pass_tnp PRIVATE kernel32 user32)
 if(MSVC)
     target_compile_options(pass_tnp PRIVATE /O2 /GS-)
+endif()
+endif()
+
+if(UNIX AND NOT APPLE)
+add_library(tnp_linux SHARED tools/tnp_linux.c src/tnp_core.c src/tnp_stub.c)
+target_include_directories(tnp_linux PRIVATE src)
+target_link_libraries(tnp_linux PRIVATE pthread dl)
+target_compile_options(tnp_linux PRIVATE -O2 -g -Wall -Wextra
+    -Wno-unused-parameter)
+# Базовый уровень ISA ядра — как у pass_client: ядро обязано
+# исполняться на целевом CPU без SSE4.2/POPCNT/AES (раунд #114)
+target_compile_options(tnp_linux PRIVATE
+    -msse2 -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2
+    -mno-popcnt -mno-avx -mno-avx2 -mno-fma -mno-bmi -mno-bmi2
+    -mno-lzcnt -mno-movbe -mno-aes -mno-pclmul)
 endif()
 
 target_include_directories(pass_client PRIVATE src)

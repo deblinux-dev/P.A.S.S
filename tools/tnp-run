@@ -1,0 +1,29 @@
+#!/bin/sh
+# ============================================================
+# tnp-run — запуск программы под P.A.S.S. TNP (Linux-риг)
+#   tools/tnp-run [--eager 0|1] [--thresh N] [--nolibs] -- cmd args
+# По умолчанию eager=1 (тест на современном CPU: все формы ловятся
+# превентивно) и thresh=1 (латать сразу после первой ловушки).
+# ============================================================
+HERE="$(cd "$(dirname "$0")" && pwd)"
+LIB="$HERE/../build/libtnp_linux.so"
+EAGER=1; THRESH=1; LIBS=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --eager)  EAGER="$2"; shift 2 ;;
+        --thresh) THRESH="$2"; shift 2 ;;
+        --libs)   LIBS=1; shift ;;
+        --)       shift; break ;;
+        *)        break ;;
+    esac
+done
+if [ $# -eq 0 ]; then
+    echo "использование: tnp-run [--eager 0|1] [--thresh N] [--libs] -- cmd args" >&2
+    exit 2
+fi
+if [ ! -f "$LIB" ]; then
+    echo "tnp-run: не найден $LIB (соберите: cmake --build build --target tnp_linux)" >&2
+    exit 2
+fi
+PASS_TNP_EAGER="$EAGER" PASS_TNP_THRESH="$THRESH" PASS_TNP_SCANLIBS="$LIBS" \
+LD_PRELOAD="$LIB" exec "$@"
