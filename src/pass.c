@@ -3,7 +3,9 @@
  * TLS, профилей, событий; сводная статистика при выходе.        */
 #include "pass.h"
 #include <stdlib.h>
+#ifdef WINDOWS
 #include <windows.h>
+#endif
 
 /* B-2022: прямой патч опций mimalloc в памяти bun (pass_b2022.c).
  * Вызывается СРАЗУ при разборе опций (см. parse_options) — клиент

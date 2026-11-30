@@ -35,16 +35,26 @@ static int reg_is_gpr_idx(opnd_t o, int *idx)
     return 1;
 }
 
-/* ── спил/восстановление временного GPR через RAW_TG ── */
-static void save_gpr_tmp(void *dc, instrlist_t *bb, instr_t *at, reg_id_t t)
+/* ── спил/восстановление временного GPR через RAW_TG/RAW_TG2 ── */
+static void save_gpr_slot(void *dc, instrlist_t *bb, instr_t *at, uint off,
+                          reg_id_t t)
 {
     pass_ins(dc, bb, at, INSTR_CREATE_mov_st(
-        dc, raw_opnd(RAW_TG, OPSZ_8), opnd_create_reg(gpr_norm(t))));
+        dc, raw_opnd(off, OPSZ_8), opnd_create_reg(gpr_norm(t))));
+}
+static void load_gpr_slot(void *dc, instrlist_t *bb, instr_t *at, uint off,
+                          reg_id_t t)
+{
+    pass_ins(dc, bb, at, INSTR_CREATE_mov_ld(
+        dc, opnd_create_reg(gpr_norm(t)), raw_opnd(off, OPSZ_8)));
+}
+static void save_gpr_tmp(void *dc, instrlist_t *bb, instr_t *at, reg_id_t t)
+{
+    save_gpr_slot(dc, bb, at, RAW_TG, t);
 }
 static void load_gpr_tmp(void *dc, instrlist_t *bb, instr_t *at, reg_id_t t)
 {
-    pass_ins(dc, bb, at, INSTR_CREATE_mov_ld(
-        dc, opnd_create_reg(gpr_norm(t)), raw_opnd(RAW_TG, OPSZ_8)));
+    load_gpr_slot(dc, bb, at, RAW_TG, t);
 }
 
 /* ══════════ POPCNT 16/32 (64-бит — в generic) ══════════ */
@@ -119,11 +129,30 @@ static int try_popcnt(void *dc, instrlist_t *bb, instr_t *i)
  * Точная inline-перепись через BSF/BSR (есть на Penryn нативно):
  *   mov t, src                  (zero-extend для 32-бит)
  *   mov dst, width              (64/32)
- *   cmp t, 1                    ; CF=1 ⟺ src==0  (как у TZCNT/LZCNT)
- *   bsf/bsr dst, t              ; ZF=1 ⟺ src==0 (SDM TZCNT/LZCNT:
- *                               "ZF set iff source==0"); src==0 →
- *                               dst не меняется (=width); src!=0 →
- *                               dst=tz/lz. SF/OF/PF undefined у обоих.
+ *   bsf/bsr dst, t              ; src==0 → dst не меняется (=width);
+ *                               ; src!=0 → dst=tz/lz — РЕЗУЛЬТАТ совпадает
+ *                               ; с TZCNT/LZCNT для всех входов.
+ * B-2037-LINUXFIX (флаги): прежний хвост «cmp t,1 (CF=⟺src==0);
+ * bsf/bsr» полагал, что BSF/BSR сохранит флаги cmp. Реальные CPU
+ * пишут флаги BSF/BSR как у логической операции от СВОЕГО результата
+ * (ZF/SF/PF — от него, CF/OF/AF — 0): флаги cmp уничтожались. Итог:
+ * CF=1 при src==0 терялся; ZF=⟺src==0 вместо SDM ZF=⟺рез==0 (TZ:
+ * рез==0 ⟺ бит 0 источника; LZ: ⟺ старший бит); PF=parity(BSF-рез)
+ * вместо 0 (нативный TZCNT/LZCNT «undefined»-флаги обнуляет).
+ * Дифф-тест t_lztz: 11 записей расходились (TZ64/32, натив vs pass).
+ * Новый флаг-хвост ставит CF/ZF точно по SDM, SF=AF=PF=OF=0 — все
+ * инструкции базовой линии:
+ *   t2 = ((src | -src) >> 63) ^ 1   → CF-бит = (src==0)         [bit0]
+ *   t  = (src&1)<<6   (TZ)          → ZF-бит = (рез==0)         [bit6]
+ *   t  = (src>>(w-1))<<6 (LZ)
+ *   t |= t2 → mov AH ← AL/CL → SAHF: CF/ZF точно; SF=PF=AF=0 из
+ *   нулевых битов образа; OF SAHF не пишет (последний писавший OF —
+ *   or/xor/and/shl = 0); DF/IF/TF SAHF не трогает. Спилы t/t2/t3 —
+ *   RAW_TG/RAW_TG2/RAW_TG3 (mov — флаги не пишут, restore после SAHF).
+ *   dst==RAX: образ флагов живёт в AH⊂RAX, поэтому результат BSF/BSR
+ *   ставится в отдельный носитель t3 и переносится в dst ПОСЛЕДНИМ
+ *   mov'ом (после SAHF) — иначе mov AH затирал бы байт 1 результата
+ *   (t_flags T3b: eax=0xNN20 вместо 32).
  * Семантика ПОЛНОСТЬЮ совпадает для всех входов, включая src==dst
  * (src берётся из temp) и mem-операнд. */
 static int try_shiftcnt(void *dc, instrlist_t *bb, instr_t *i, int is_tz)
@@ -139,27 +168,84 @@ static int try_shiftcnt(void *dc, instrlist_t *bb, instr_t *i, int is_tz)
     tw = t;
     if (dsz_i == 32)
         tw = reg_64_to_32(t);                     /* r32-запись обнуляет верх */
-    save_gpr_tmp(dc, bb, i, t);
+    /* темпы: t — src; t2 — CF-бит; t3 — носитель результата (только
+     * при dst==RAX, когда AH⊂RAX занят образом флагов) */
+    static const reg_id_t cand[] = { DR_REG_RDX, DR_REG_RSI, DR_REG_RDI,
+        DR_REG_R8, DR_REG_R9, DR_REG_R10, DR_REG_R11,
+        DR_REG_R12, DR_REG_R13, DR_REG_R14, DR_REG_R15 };
+    reg_id_t t2 = DR_REG_NULL, t3 = DR_REG_NULL;
+    int dst_is_rax = (di == gpr_idx(DR_REG_RAX));
+    for (uint k = 0; k < sizeof(cand) / sizeof(cand[0]); k++) {
+        reg_id_t c = cand[k];
+        if (c == gpr_norm(t) || c == gpr_norm(opnd_get_reg(d0))) continue;
+        if (t2 == DR_REG_NULL) { t2 = c; continue; }
+        t3 = c;
+        break;                                    /* t3 = второй после t2 */
+    }
+    if (t2 == DR_REG_NULL || (dst_is_rax && t3 == DR_REG_NULL)) return 0;
+    save_gpr_slot(dc, bb, i, RAW_TG, t);
+    save_gpr_slot(dc, bb, i, RAW_TG2, t2);
+    if (dst_is_rax)
+        save_gpr_slot(dc, bb, i, RAW_TG3, t3);
     /* t = zero-extended src (mem или reg; r32-загрузка обнуляет верх) */
-    if (opnd_is_memory_reference(s0))
-        pass_ins(dc, bb, i, INSTR_CREATE_mov_ld(
-            dc, opnd_create_reg(tw), s0));
-    else
-        pass_ins(dc, bb, i, INSTR_CREATE_mov_ld(
-            dc, opnd_create_reg(tw), s0));
-    /* dst = width (imm32, знакорасширенный — imm64 у mov/cmp не энкодится) */
+    pass_ins(dc, bb, i, INSTR_CREATE_mov_ld(dc, opnd_create_reg(tw), s0));
+    /* носитель результата: dst напрямую, либо t3 при dst==RAX */
+    opnd_t res = d0;
+    reg_id_t tw3 = DR_REG_NULL;
+    if (dst_is_rax) {
+        tw3 = (dsz_i == 64) ? gpr_norm(t3) : reg_64_to_32(t3);
+        res = opnd_create_reg(tw3);
+    }
+    /* res = width (imm32, знакорасширенный — imm64 у mov/cmp не энкодится);
+     * src==0 → BSF/BSR res не меняет → res остаётся width (как TZCNT/LZCNT) */
     pass_ins(dc, bb, i, INSTR_CREATE_mov_imm(
-        dc, d0, opnd_create_immed_int(dsz_i, OPSZ_4)));
-    /* CF=1 ⟺ src==0 */
-    pass_ins(dc, bb, i, INSTR_CREATE_cmp(
-        dc, opnd_create_reg(tw),
-        opnd_create_immed_int(1, OPSZ_4)));
-    /* ZF=1 ⟺ src==0; src==0 → dst остаётся width; src!=0 → dst=tz/lz */
+        dc, res, opnd_create_immed_int(dsz_i, OPSZ_4)));
+    /* результат: src==0 → res остаётся width; src!=0 → res=tz/lz */
     if (is_tz)
-        pass_ins(dc, bb, i, INSTR_CREATE_bsf(dc, d0, opnd_create_reg(tw)));
+        pass_ins(dc, bb, i, INSTR_CREATE_bsf(dc, res, opnd_create_reg(tw)));
     else
-        pass_ins(dc, bb, i, INSTR_CREATE_bsr(dc, d0, opnd_create_reg(tw)));
-    load_gpr_tmp(dc, bb, i, t);
+        pass_ins(dc, bb, i, INSTR_CREATE_bsr(dc, res, opnd_create_reg(tw)));
+    /* ── флаг-хвост (B-2037-LINUXFIX): CF/ZF по SDM, SF=AF=PF=OF=0 ── */
+    /* t2 = (src!=0) → ^1 → CF-бит */
+    pass_ins(dc, bb, i, INSTR_CREATE_mov_ld(
+        dc, opnd_create_reg(gpr_norm(t2)), opnd_create_reg(gpr_norm(t))));
+    pass_ins(dc, bb, i, INSTR_CREATE_neg(dc, opnd_create_reg(gpr_norm(t2))));
+    pass_ins(dc, bb, i, INSTR_CREATE_or(dc, opnd_create_reg(gpr_norm(t2)),
+                                        opnd_create_reg(gpr_norm(t))));
+    pass_ins(dc, bb, i, INSTR_CREATE_shr(dc, opnd_create_reg(gpr_norm(t2)),
+                                         OPND_CREATE_INT8(63)));
+    pass_ins(dc, bb, i, INSTR_CREATE_xor(dc, opnd_create_reg(gpr_norm(t2)),
+                                         OPND_CREATE_INT8(1)));
+    /* t = ZF-бит на месте бита 6: TZ — рез==0 ⟺ бит 0 источника;
+     * LZ — рез==0 ⟺ старший бит (t = zero-extended src) */
+    if (is_tz)
+        pass_ins(dc, bb, i, INSTR_CREATE_and(dc, opnd_create_reg(gpr_norm(t)),
+                                             OPND_CREATE_INT8(1)));
+    else
+        pass_ins(dc, bb, i, INSTR_CREATE_shr(dc, opnd_create_reg(gpr_norm(t)),
+                                             OPND_CREATE_INT8(dsz_i == 64 ? 63 : 31)));
+    pass_ins(dc, bb, i, INSTR_CREATE_shl(dc, opnd_create_reg(gpr_norm(t)),
+                                         OPND_CREATE_INT8(6)));
+    pass_ins(dc, bb, i, INSTR_CREATE_or(dc, opnd_create_reg(gpr_norm(t)),
+                                        opnd_create_reg(gpr_norm(t2))));
+    /* образ байта → AH (8-битный mov, флаги не пишет; AL/CL/AH —
+     * legacy-байтовые регистры, REX не нужен). При dst==RAX порча
+     * байта rax допустима: dst полностью перезаписывается ниже. */
+    pass_ins(dc, bb, i, INSTR_CREATE_mov_st(
+        dc, opnd_create_reg(DR_REG_AH),
+        opnd_create_reg(t == DR_REG_RAX ? DR_REG_AL : DR_REG_CL)));
+    /* SAHF: CF/ZF из образа; SF=PF=AF=0 (нули в байте); OF не пишется */
+    pass_ins(dc, bb, i, INSTR_CREATE_sahf(dc));
+    /* перенос результата в dst ПОСЛЕ SAHF (mov флагов не пишет);
+     * r32-форма обнуляет верх — как r32-запись у реального TZCNT/LZCNT */
+    if (dst_is_rax)
+        pass_ins(dc, bb, i, INSTR_CREATE_mov_ld(dc, d0,
+                                                opnd_create_reg(tw3)));
+    /* восстановление темпов ПОСЛЕ SAHF и переноса (mov — флаги не трогают) */
+    if (dst_is_rax)
+        load_gpr_slot(dc, bb, i, RAW_TG3, t3);
+    load_gpr_slot(dc, bb, i, RAW_TG2, t2);
+    load_gpr_slot(dc, bb, i, RAW_TG, t);
     instrlist_remove(bb, i);
     instr_destroy(dc, i);
     return 1;
