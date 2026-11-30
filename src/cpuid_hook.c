@@ -194,16 +194,16 @@ void cpuid_init(void)
     }
 
     if (g_cfg.verbose) {
-        dr_fprintf(STDERR, "[P.A.S.S.] host leaf1 ecx=%08x edx=%08x, spoofed l1 ecx=%08x edx=%08x\n",
+        PASS_PRINTF( "[P.A.S.S.] host leaf1 ecx=%08x edx=%08x, spoofed l1 ecx=%08x edx=%08x\n",
                    g_cpuid.l1[2] & 0, 0, g_cpuid.l1[2], g_cpuid.l1[3]);
         {
             uint32_t ra, rb, rc, rd;
             if (pass_cpuid(1, &ra, &rb, &rc, &rd))
-                dr_fprintf(STDERR, "[P.A.S.S.] live cpuid(1): ecx=%08x edx=%08x\n", rc, rd);
+                PASS_PRINTF( "[P.A.S.S.] live cpuid(1): ecx=%08x edx=%08x\n", rc, rd);
             else
-                dr_fprintf(STDERR, "[P.A.S.S.] live cpuid(1) FAILED\n");
+                PASS_PRINTF( "[P.A.S.S.] live cpuid(1) FAILED\n");
         }
-        dr_fprintf(STDERR, "[P.A.S.S.] exposed: sse4.1=%d sse4.2=%d popcnt=%d avx=%d avx2=%d fma=%d bmi1=%d bmi2=%d aes=%d\n",
+        PASS_PRINTF( "[P.A.S.S.] exposed: sse4.1=%d sse4.2=%d popcnt=%d avx=%d avx2=%d fma=%d bmi1=%d bmi2=%d aes=%d\n",
                    has(exposed, F_SSE41), has(exposed, F_SSE42),
                    has(exposed, F_POPCNT), has(exposed, F_AVX),
                    has(exposed, F_AVX2), has(exposed, F_FMA),
@@ -271,7 +271,7 @@ void emu_cpuid(void)
     }
     cpu[2] = out[0]; cpu[3] = out[1]; cpu[4] = out[2]; cpu[5] = out[3];
     if (g_cfg.verbose >= 2)
-        dr_fprintf(STDERR, "[P.A.S.S.] emu_cpuid leaf=%08x sub=%u -> eax=%08x ebx=%08x ecx=%08x edx=%08x\n",
+        PASS_PRINTF( "[P.A.S.S.] emu_cpuid leaf=%08x sub=%u -> eax=%08x ebx=%08x ecx=%08x edx=%08x\n",
                    leaf, sub, out[0], out[1], out[2], out[3]);
 }
 

@@ -41,7 +41,7 @@ extern void pass_b2024_spinwatch_start(long interval_ms, long delay_ms);
 /* ── профиль → human-readable сводка ── */
 static void print_banner(void)
 {
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
         "\n"
         "  ╔══════════════════════════════════════════════╗\n"
         "  ║  P.A.S.S. — Performance Adaptive SIMD        ║\n"
@@ -124,6 +124,9 @@ static void parse_options(int argc, const char *argv[])
             }
         } else if (strcmp(a, "-strace") == 0) {
             g_strace = 1;
+        } else if (strcmp(a, "-debug") == 0 || strcmp(a, "--debug") == 0) {
+            /* B-2038: полный диагностический вывод (иначе клиент молчит) */
+            g_debug = 1;
         } else if (strncmp(a, "-mifix=", 7) == 0) {
             /* B-2022: патч опций mimalloc СРАЗУ — до любой прочей
              * инициализации. Один токен без пробелов (лаунчер
@@ -201,6 +204,8 @@ int g_spinwatch_ms = -1;  /* B-2024: -spinwatch <мс>; -1 = авто (вкл с
 int g_no_spinwatch = 0;   /* B-2024: -nospinwatch (бисекция) */
 int g_do_fuzz = 0;       /* -fuzz: перебор карт рерайтера */
 int g_strace = 0;        /* -strace: syscall-трейсер (diag B-2010) */
+int g_debug = 0;         /* B-2038: -debug (--debug): полный вывод; по
+                          * умолчанию клиент молчит (PASS_PRINTF no-op)  */
 int g_special_only = -1; /* -specialonly N: спец-путь только для одного opc */
 int g_probe_alloc = -1;  /* B-2019: -probealloc/-noprobealloc; -1 = авто
                           * (включаются вместе с -strace на Windows)  */
@@ -318,7 +323,7 @@ static void pass_thread_init(void *dc)
         static volatile long thlog;
         if (thlog < 20) {
             thlog++;
-            dr_fprintf(STDERR, "[P.A.S.S.][TH] init tid=%llu\n",
+            PASS_PRINTF( "[P.A.S.S.][TH] init tid=%llu\n",
                        (unsigned long long)dr_get_thread_id(dc));
         }
     }
@@ -338,7 +343,7 @@ static void pass_thread_exit(void *dc)
         static volatile long thlog;
         if (thlog < 20) {
             thlog++;
-            dr_fprintf(STDERR, "[P.A.S.S.][TH] exit tid=%llu\n",
+            PASS_PRINTF( "[P.A.S.S.][TH] exit tid=%llu\n",
                        (unsigned long long)dr_get_thread_id(dc));
         }
     }
@@ -382,7 +387,7 @@ static void pass_exit(void)
         top[t] = best;
     }
 
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
         "\n[P.A.S.S.] ── итоги ──────────────────────────────────\n"
         "  target            : %s\n"
         "  базовых блоков    : %u\n"
@@ -393,10 +398,10 @@ static void pass_exit(void)
         g_cfg.target_name, g_stat_bbs, static_total,
         (unsigned long long)g_dyn_generic, g_stat_trap, unsup_total);
     if (top[0] >= 0) {
-        dr_fprintf(STDERR, "  top generic: ");
+        PASS_PRINTF( "  top generic: ");
         for (int t = 0; t < 5 && top[t] >= 0; t++)
-            dr_fprintf(STDERR, "%s=%u ", opc_name(top[t]), g_stat_generic[top[t]]);
-        dr_fprintf(STDERR, "\n");
+            PASS_PRINTF( "%s=%u ", opc_name(top[t]), g_stat_generic[top[t]]);
+        PASS_PRINTF( "\n");
     }
     /* B-2016: последние generic-опы — если процесс умер без итогов
      * (fastfail), у пользователя не будет и этой строки; здесь она для
@@ -419,10 +424,10 @@ static void pass_exit(void)
             }
             stop[t] = best;
         }
-        dr_fprintf(STDERR, "  top static: ");
+        PASS_PRINTF( "  top static: ");
         for (int t = 0; t < 10 && stop[t] >= 0; t++)
-            dr_fprintf(STDERR, "%s=%u ", opc_name(stop[t]), g_stat_static[stop[t]]);
-        dr_fprintf(STDERR, "\n");
+            PASS_PRINTF( "%s=%u ", opc_name(stop[t]), g_stat_static[stop[t]]);
+        PASS_PRINTF( "\n");
     }
     /* §7.3: топ-5 НЕобработанных опкодов (left-native/trap-класс).
      * Пусто в здоровом прогоне; ненулевой — прямое имя виновника
@@ -440,18 +445,18 @@ static void pass_exit(void)
             }
             utop[t] = best;
         }
-        dr_fprintf(STDERR, "  top unsupported: ");
+        PASS_PRINTF( "  top unsupported: ");
         for (int t = 0; t < 5 && utop[t] >= 0; t++)
-            dr_fprintf(STDERR, "%s=%u ", opc_name(utop[t]), g_stat_unsupported[utop[t]]);
-        dr_fprintf(STDERR, "\n");
+            PASS_PRINTF( "%s=%u ", opc_name(utop[t]), g_stat_unsupported[utop[t]]);
+        PASS_PRINTF( "\n");
     }
-    dr_fprintf(STDERR, "  recreate: ours=%u skipTG=%u restored=%u nobuf=%u\n",
+    PASS_PRINTF( "  recreate: ours=%u skipTG=%u restored=%u nobuf=%u\n",
                g_rs_ours, g_rs_skip_tg, g_rs_restored, g_rs_nobuf);
 #ifdef WINDOWS
     {
         extern int g_n_raise_swallowed; /* strace.c: pre-syscall глотание */
         if (g_n_raise_swallowed > 0)
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "  исключений thread-name/ODS проглочено: %d "
                        "(B-2015: без этого Godot и драйверы графики умирали)\n",
                        g_n_raise_swallowed);
@@ -461,7 +466,7 @@ static void pass_exit(void)
      * пустая не печатается (конфигурации без исключений не шумят) */
     if (pass_excstat_total() > 0)
         pass_excstat_dump();
-    dr_fprintf(STDERR, "[P.A.S.S.] ─────────────────────────────────────────\n\n");
+    PASS_PRINTF( "[P.A.S.S.] ─────────────────────────────────────────\n\n");
 }
 
 DR_EXPORT
@@ -483,7 +488,7 @@ void dr_client_main(client_id_t id, int argc, const char *argv[])
         }
     }
 #endif
-    dr_fprintf(STDERR, "[P.A.S.S.] client base " PIFX "\n",
+    PASS_PRINTF( "[P.A.S.S.] client base " PIFX "\n",
                (ptr_uint_t)dr_get_client_base(id));
 #ifdef LINUX
     /* §7.3: DR загружен кастомным лоадером (анонимно в maps) — печатаем
@@ -494,7 +499,7 @@ void dr_client_main(client_id_t id, int argc, const char *argv[])
             char line[512];
             while (fgets(line, sizeof(line), mf) != NULL)
                 if (strstr(line, "r-xp") != NULL)
-                    dr_fprintf(STDERR, "[MAP] %s", line);
+                    PASS_PRINTF( "[MAP] %s", line);
             fclose(mf);
         }
     }
@@ -504,7 +509,7 @@ void dr_client_main(client_id_t id, int argc, const char *argv[])
 #endif
     (void)id;
     dr_set_client_name("P.A.S.S.", "https://example.invalid/pass");
-    dr_fprintf(STDERR, "[P.A.S.S.] build stamp B-2032 (v0.3.7-diag)\n");
+    PASS_PRINTF( "[P.A.S.S.] build stamp B-2032 (v0.3.7-diag)\n");
     /* B-2020: bitrace tzcnt/popcnt/lzcnt + seg-форензика (pass_b2020.c) */
     {
         extern void pass_b2020_enable(void);
@@ -565,7 +570,7 @@ void dr_client_main(client_id_t id, int argc, const char *argv[])
     uint align = 16;
     if (!dr_raw_tls_calloc(&g_tls_seg, &g_tls_raw_off,
                            RAW_SIZE / 8, align)) {
-        dr_fprintf(STDERR, "[P.A.S.S.] FATAL: dr_raw_tls_calloc failed\n");
+        PASS_PRINTF( "[P.A.S.S.] FATAL: dr_raw_tls_calloc failed\n");
         dr_abort();
     }
     /* главный поток: thread-init для него уже не придёт — инициализируем сейчас */

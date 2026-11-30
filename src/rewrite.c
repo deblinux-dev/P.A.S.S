@@ -61,16 +61,16 @@ void pass_ins(void *dc, instrlist_t *bb, instr_t *at, instr_t *in)
             has_rip_rel = opnd_is_near_rel_addr(instr_get_src(in, q));
         if (!has_rip_rel && instr_encode(dc, in, encbuf) == NULL) {
             /* однострочный формат: хвост 200Б в CI должен поймать всё */
-            dr_fprintf(STDERR, "[P.A.S.S.] UNENCODABLE new-opc=%d(0x%x) <<< ",
+            PASS_PRINTF( "[P.A.S.S.] UNENCODABLE new-opc=%d(0x%x) <<< ",
                        instr_get_opcode(in), instr_get_opcode(in));
             opnd_disassemble(dc, instr_get_dst(in, 0), STDERR);
-            dr_fprintf(STDERR, " , ");
+            PASS_PRINTF( " , ");
             if (instr_num_srcs(in) > 0)
                 opnd_disassemble(dc, instr_get_src(in, 0), STDERR);
-            dr_fprintf(STDERR, " <<< orig-opc=%d app=" PIFX " <<< ",
+            PASS_PRINTF( " <<< orig-opc=%d app=" PIFX " <<< ",
                        instr_get_opcode(at), (ptr_uint_t)instr_get_app_pc(at));
             instr_disassemble(dc, at, STDERR);
-            dr_fprintf(STDERR, " >>> END\n");
+            PASS_PRINTF( " >>> END\n");
             dr_flush_file(STDERR);
             dr_abort();
         }
@@ -363,7 +363,7 @@ static void build_desc(instr_t *i, emu_desc_t *d)
 int rewrite_generic_instr(void *dc, instrlist_t *bb, instr_t *i)
 {
     if (g_cfg.verbose >= 2)
-        dr_fprintf(STDERR, "[P.A.S.S.] generic: opc=%d\n", instr_get_opcode(i));
+        PASS_PRINTF( "[P.A.S.S.] generic: opc=%d\n", instr_get_opcode(i));
 
     emu_desc_t *d = (emu_desc_t *)dr_global_alloc(sizeof(emu_desc_t));
     build_desc(i, d);
@@ -821,7 +821,7 @@ opnd_t pass_traced_get_dst(instr_t *in, uint pos, void *ra)
         on = (getenv("PASS_OPND_TRACE") != NULL);
     if (on && (!instr_operands_valid(in) || pos >= (uint)instr_num_dsts(in))) {
         void *self = (void *)&pass_traced_get_dst;
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][OPND-TRAP] dst pos=%u ndst=%u nsrc=%u opc=%d "
                    "meta=%d valid=%d ra=" PIFX " self=" PIFX "\n",
                    pos, (uint)instr_num_dsts(in), (uint)instr_num_srcs(in),
@@ -841,7 +841,7 @@ opnd_t pass_traced_get_src(instr_t *in, uint pos, void *ra)
         on = (getenv("PASS_OPND_TRACE") != NULL);
     if (on && (!instr_operands_valid(in) || pos >= (uint)instr_num_srcs(in))) {
         void *self = (void *)&pass_traced_get_src;
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][OPND-TRAP] src pos=%u ndst=%u nsrc=%u opc=%d "
                    "meta=%d valid=%d ra=" PIFX " self=" PIFX "\n",
                    pos, (uint)instr_num_dsts(in), (uint)instr_num_srcs(in),
@@ -860,7 +860,7 @@ static void report_unsupported(void *dc, instr_t *i)
     if (opc < OPC_MAX)
         PASS_ATOMIC_INC32(&g_stat_unsupported[opc]);
     if (g_cfg.verbose) {
-        dr_fprintf(STDERR, "[P.A.S.S.] нет эмуляции для opc=%d @ " PIFX
+        PASS_PRINTF( "[P.A.S.S.] нет эмуляции для opc=%d @ " PIFX
                            " — останется на trap-fallback\n", opc,
                    (ptr_uint_t)instr_get_app_pc(i));
     }
@@ -893,13 +893,13 @@ static int run_rewriter(void *dc, instrlist_t *bb, instr_t *i, rewrite_fn_t fn)
     if (handled)
         PASS_ATOMIC_INC32(&g_bb_rwseq);
     if (handled && g_cfg.verbose >= 3) {
-        dr_fprintf(STDERR, "[P.A.S.S.] rewrite opc=%d @ " PIFX ":\n",
+        PASS_PRINTF( "[P.A.S.S.] rewrite opc=%d @ " PIFX ":\n",
                    opc0, (ptr_uint_t)pc);
         instr_t *n = (prev != NULL) ? instr_get_next(prev) : instrlist_first(bb);
         while (n != sentinel && n != NULL) {
-            dr_fprintf(STDERR, "    ");
+            PASS_PRINTF( "    ");
             instr_disassemble(dc, n, STDERR);
-            dr_fprintf(STDERR, "\n");
+            PASS_PRINTF( "\n");
             n = instr_get_next(n);
         }
     }

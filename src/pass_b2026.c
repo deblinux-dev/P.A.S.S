@@ -22,6 +22,7 @@
  * Гейт: -norepair.  Лог: [P.A.S.S.][B26].
  * ============================================================ */
 #include "dr_api.h"
+#include "pass.h"
 #include "drwrap.h"
 
 #ifdef WINDOWS
@@ -73,7 +74,7 @@ static void b26_scan_pre(void *wrapcxt, void **user_data)
     {
         unsigned c = ++g_hook_calls;
         if (c <= 60) {
-            dr_fprintf(STDERR, "[P.A.S.S.][B26] call#%u rcx=%llx\n", c, map);
+            PASS_PRINTF( "[P.A.S.S.][B26] call#%u rcx=%llx\n", c, map);
         }
     }
     if (map == 0) return;
@@ -121,7 +122,7 @@ static void b26_scan_pre(void *wrapcxt, void **user_data)
             unsigned l = ++*(volatile unsigned*)&logged;
             (void)l;
             if (g_hook_calls <= 200000) {
-                dr_fprintf(STDERR,
+                PASS_PRINTF(
                            "[P.A.S.S.][B26] call#%u rcx=%llx grp=%llx via=%llu"
                            " meta=%llx mask=%llx\n",
                            c, map, grp, via, meta, mask);
@@ -158,7 +159,7 @@ static void b26_scan_pre(void *wrapcxt, void **user_data)
 
     unsigned n = ++g_repaired;
     if (n <= 64)
-        dr_fprintf(STDERR, "[P.A.S.S.][B26] map repaired #%u meta=%llx len=%llu\n",
+        PASS_PRINTF( "[P.A.S.S.][B26] map repaired #%u meta=%llx len=%llu\n",
                    n, meta, len);
 }
 
@@ -176,7 +177,7 @@ void pass_b2026_repair_install(void)
         if (drwrap_wrap(fn, b26_scan_pre, NULL)) ok++;
         else fail++;
     }
-    dr_fprintf(STDERR, "[P.A.S.S.][B26] repair-watch: hooked %d/%u scan-функций (fail %d)\n",
+    PASS_PRINTF( "[P.A.S.S.][B26] repair-watch: hooked %d/%u scan-функций (fail %d)\n",
                ok, (unsigned)B26_SCAN_N, fail);
 }
 

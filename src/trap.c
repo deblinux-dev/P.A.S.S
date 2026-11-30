@@ -23,12 +23,12 @@ static int g_fail_streak;
  * со 100% CPU хуже честного краха с диагнозом */
 static void trap_deadloop_abort(void *dc, instr_t *ins)
 {
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "P.A.S.S.: замкнутый trap-цикл — приложение возвращает\n"
                "управление на одну и ту же инструкцию %d раз подряд:\n"
                "  ", TRAP_FAIL_LIMIT);
     instr_disassemble(dc, ins, STDERR);
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "\nP.A.S.S. не может её эмулировать. Чтобы не зависать\n"
                "безмолвно со 100%% CPU — завершаю процесс (код 86).\n");
     dr_exit_process(86);
@@ -66,7 +66,7 @@ static int trap_emulate(void *dc, dr_mcontext_t *mc)
      * Без этого «закрытый» trap-цикл (одна и та же инструкция снова и
      * снова) выглядит как безмолвный спин 100% CPU. */
     if (g_cfg.verbose >= 1)
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.] trap: SIGILL opc=%d @ " PIFX " (%d/%d)\n",
                    opc, (ptr_uint_t)mc->pc, g_fail_streak, TRAP_FAIL_LIMIT);
 
@@ -79,7 +79,7 @@ static int trap_emulate(void *dc, dr_mcontext_t *mc)
          * чистый repro: bun -target native -cpu max → rc=132). */
         if (opc == OP_ud2 && g_cfg.verbose >= 1) {
             uint8_t *p = (uint8_t *)mc->pc;
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[P.A.S.S.][UD2DUMP] pc=" PIFX " rax=" PIFX
                        " rcx=" PIFX " rdx=" PIFX " rbx=" PIFX
                        " rsp=" PIFX " rbp=" PIFX " rsi=" PIFX
@@ -90,8 +90,8 @@ static int trap_emulate(void *dc, dr_mcontext_t *mc)
                        mc->r8, mc->r9, mc->r10, mc->r11,
                        (unsigned)mc->xflags);
             for (int b = -16; b < 8; b++)
-                dr_fprintf(STDERR, " %02x", p[b]);
-            dr_fprintf(STDERR, "\n");
+                PASS_PRINTF( " %02x", p[b]);
+            PASS_PRINTF( "\n");
         }
         instr_destroy(dc, ins);
         return 0;   /* инструкция легальна — SIGILL по другой причине */
@@ -177,11 +177,11 @@ static int trap_emulate(void *dc, dr_mcontext_t *mc)
     *(uint32_t *)(buf + BUF_FLAGS) = (uint32_t)mc->xflags;
 
     if (!emu_generic(d)) {
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.] trap: НЕТ эмуляции opc=%d @ " PIFX
                    " — передаём приложению: ", opc, (ptr_uint_t)mc->pc);
         instr_disassemble(dc, ins, STDERR);
-        dr_fprintf(STDERR, " (серия %d/%d)\n", g_fail_streak, TRAP_FAIL_LIMIT);
+        PASS_PRINTF( " (серия %d/%d)\n", g_fail_streak, TRAP_FAIL_LIMIT);
         if (g_fail_streak >= TRAP_FAIL_LIMIT)
             trap_deadloop_abort(dc, ins);
         dr_global_free(d, sizeof(emu_desc_t));
@@ -228,7 +228,7 @@ static dr_signal_action_t pass_signal_event(void *dc, dr_siginfo_t *info)
         app_pc pc = (info->mcontext != NULL) ? info->mcontext->pc
                   : (info->raw_mcontext_valid && info->raw_mcontext != NULL
                      ? info->raw_mcontext->pc : NULL);
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.] SIGSEGV @ app_pc " PIFX
                    " access=" PIFX "\n  rax=" PIFX " rbx=" PIFX
                    " rcx=" PIFX " rdx=" PIFX " rdi=" PIFX " rsi=" PIFX
@@ -264,7 +264,7 @@ static dr_signal_action_t pass_signal_event(void *dc, dr_siginfo_t *info)
                 if (!dr_safe_read((void *)(rbp + 8), sizeof(ret), &ret, NULL) ||
                     !dr_safe_read((void *)rbp, sizeof(next), &next, NULL))
                     break;
-                dr_fprintf(STDERR, "  frame[%02d] rbp=" PIFX " ret=" PIFX "\n",
+                PASS_PRINTF( "  frame[%02d] rbp=" PIFX " ret=" PIFX "\n",
                            f, rbp, ret);
                 if (next <= rbp)
                     break; /* цепочка сошла на нет или в другой стек */
@@ -357,7 +357,7 @@ static bool pass_exception_event(void *dc, dr_exception_t *exc)
                  * slab-header [slab+0x6c] на несмапированной базе) */
                 if (av_logged <= 6 && exc->mcontext != NULL) {
                     dr_mcontext_t *mc = exc->mcontext;
-                    dr_fprintf(STDERR,
+                    PASS_PRINTF(
                                "[EXC-R] av#%d rax=" PIFX " rbx=" PIFX
                                " rcx=" PIFX " rdx=" PIFX " rsi=" PIFX
                                " rdi=" PIFX " rsp=" PIFX " rbp=" PIFX
@@ -373,7 +373,7 @@ static bool pass_exception_event(void *dc, dr_exception_t *exc)
             }
         }
         if (exc->record != NULL && (exc_is_diag(code) || log_av))
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[EXC] code=0x%08x addr=" PIFX " rawpc=" PIFX
                        " apppc=" PIFX "\n",
                        (unsigned)exc->record->ExceptionCode,
@@ -397,7 +397,7 @@ static bool pass_exception_event(void *dc, dr_exception_t *exc)
          * править нечего. Возврат после redirect не важен. */
         if (exc_is_swallowed(code)) {
             if (g_cfg.verbose)
-                dr_fprintf(STDERR,
+                PASS_PRINTF(
                            "[P.A.S.S.] swallow benign exception 0x%08x "
                            "(нативно глотается системой)\n", code);
             dr_redirect_execution(exc->mcontext);
@@ -416,7 +416,7 @@ static bool pass_exception_event(void *dc, dr_exception_t *exc)
          * обработчика — процесс умрёт с тем же кодом, как без PASS. */
         return true;
     if (g_cfg.verbose) {
-        dr_fprintf(STDERR, "[P.A.S.S.] trap (Win): illegal instr @ " PIFX "\n",
+        PASS_PRINTF( "[P.A.S.S.] trap (Win): illegal instr @ " PIFX "\n",
                    (ptr_uint_t)exc->mcontext->pc);
     }
     if (trap_emulate(dc, exc->mcontext)) {
@@ -473,13 +473,13 @@ static VOID NTAPI pass_RaiseException_pre(void *wrapcxt, void **user_data)
         static volatile long repl_seen;
         if (repl_seen < 30) {
             repl_seen++;
-            dr_fprintf(STDERR, "[P.A.S.S.][REPL] RaiseException code=0x%08x\n", uc);
+            PASS_PRINTF( "[P.A.S.S.][REPL] RaiseException code=0x%08x\n", uc);
         }
     }
     if (uc == 0x406D1388u || uc == 0x40010006u || uc == 0x4001000Au) {
         extern int g_n_raise_swallowed; /* strace.c */
         if (g_n_raise_swallowed < 50)
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[P.A.S.S.] swallow RaiseException(0x%08x) — "
                        "thread-name/ODS (drwrap-skip, B-2035)\n", uc);
         g_n_raise_swallowed++;
@@ -500,7 +500,7 @@ int pass_drwrap_ensure(void)
     if (g_drwrap_ready)
         return 1;
     if (!drwrap_init()) {
-        dr_fprintf(STDERR, "[P.A.S.S.] drwrap_init FAILED\n");
+        PASS_PRINTF( "[P.A.S.S.] drwrap_init FAILED\n");
         return 0;
     }
     g_drwrap_ready = 1;
@@ -517,7 +517,7 @@ void pass_raise_hook_install(void)
     extern int g_no_raisehook; /* B-2025: -noraisehook (бисекция краша
                                 * drwrap.dll+0x5534 из лога B-2024) */
     if (g_no_raisehook) {
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.] RaiseException hook SKIPPED (-noraisehook,"
                    " бисекция B-2025)\n");
         return;
@@ -535,7 +535,7 @@ void pass_raise_hook_install(void)
     a3 = (k32md != NULL) ? (void *)dr_get_proc_address(k32md->handle, "RaiseException") : NULL;
     if (k32md != NULL)
         dr_free_module_data(k32md);
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.] RaiseException addrs: k32=" PIFX " kbase=" PIFX
                " drpa=" PIFX "\n",
                (ptr_uint_t)a1, (ptr_uint_t)a2, (ptr_uint_t)a3);
@@ -549,11 +549,11 @@ void pass_raise_hook_install(void)
             drwrap_wrap(a3, pass_RaiseException_pre, NULL))
             ok++;
         if (ok > 0)
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[P.A.S.S.] RaiseException hook installed x%d (B-2035: "
                        "0x406D1388/ODS skip в источнике; оригинал — для C++ EH)\n", ok);
         else
-            dr_fprintf(STDERR, "[P.A.S.S.] drwrap_wrap(RaiseException) FAILED\n");
+            PASS_PRINTF( "[P.A.S.S.] drwrap_wrap(RaiseException) FAILED\n");
     }
 }
 #endif

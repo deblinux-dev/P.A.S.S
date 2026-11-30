@@ -48,12 +48,12 @@ static void pass_segv_handler(int sig, siginfo_t *si, void *uc)
     ucontext_t *u = (ucontext_t *)uc;
     ptr_uint_t rip = (ptr_uint_t)u->uc_mcontext.gregs[REG_RIP];
     ptr_uint_t rsp = (ptr_uint_t)u->uc_mcontext.gregs[REG_RSP];
-    dr_fprintf(STDERR, "[P.A.S.S.][SEGV] sig=%d rip=" PIFX " fault=" PIFX
+    PASS_PRINTF( "[P.A.S.S.][SEGV] sig=%d rip=" PIFX " fault=" PIFX
                        " rsp=" PIFX "\n", sig, rip, (ptr_uint_t)si->si_addr, rsp);
     /* ближайший модуль для RIP */
     for (int k = 0; k < g_nexec; k++)
         if (rip >= g_exec[k].lo && rip < g_exec[k].hi)
-            dr_fprintf(STDERR, "[P.A.S.S.][SEGV] rip in mod+%d (base " PIFX ")\n",
+            PASS_PRINTF( "[P.A.S.S.][SEGV] rip in mod+%d (base " PIFX ")\n",
                        (int)(rip - g_exec[k].lo), g_exec[k].lo);
     /* скан стека: кодовые указатели = кандидаты в адреса возврата */
     int printed = 0;
@@ -61,7 +61,7 @@ static void pass_segv_handler(int sig, siginfo_t *si, void *uc)
          sp += 8) {
         ptr_uint_t v = *(ptr_uint_t *)sp;
         if (in_exec(v)) {
-            dr_fprintf(STDERR, "[P.A.S.S.][SEGV] stk " PIFX ": " PIFX
+            PASS_PRINTF( "[P.A.S.S.][SEGV] stk " PIFX ": " PIFX
                                " (mod+" PIFX ")\n",
                        sp, v, v - g_exec[0].lo);
             printed++;
@@ -246,13 +246,14 @@ void pass_veh_install(void *client_base, size_t client_size)
         /* размер не критичен: верхнюю границу берём с запасом 64МБ */
         veh_dr_hi = (char *)drm + 0x4000000;
     }
-    veh_errh = GetStdHandle(STD_ERROR_HANDLE);
+    /* B-2038: в продакшене (без --debug) VEH-логгер молчит */
+    veh_errh = pass_out_dbg() ? GetStdHandle(STD_ERROR_HANDLE) : NULL;
     if (veh_errh == INVALID_HANDLE_VALUE || veh_errh == NULL) {
         /* stderr может быть не открыт — пишем хоть куда-то? нет: без дампа */
         veh_errh = NULL;
     }
     AddVectoredExceptionHandler(1, veh_log);
-    {
+    if (veh_errh != NULL) {
         char msg[160];
         char *p = msg;
         memcpy(p, "[P.A.S.S.] VEH installed: client ", 33); p += 33;

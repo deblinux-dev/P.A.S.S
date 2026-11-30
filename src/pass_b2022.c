@@ -30,6 +30,7 @@
  *   только uintptr_t; RVA (младше 4ГиБ) — unsigned long допустим.
  * ============================================================ */
 #include "dr_api.h"
+#include "pass.h"
 
 #ifdef WINDOWS
 #include <windows.h>
@@ -116,6 +117,8 @@ static const mi_opt_entry mi_opts[] = {
 static void b2_out(const char* s)
 {
     DWORD written = 0;
+    /* B-2038: продакшен-тишина (как b23_out в pass_b2023.c) */
+    if (!(g_debug || g_strace || g_cfg.verbose > 0)) return;
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s,
               (DWORD)lstrlenA(s), &written, NULL);
 }

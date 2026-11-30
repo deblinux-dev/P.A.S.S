@@ -24,6 +24,7 @@
  * этому отпечатку таблица расширяется офлайн, .pdata-анализ как в B-2019).
  * ═══════════════════════════════════════════════════════════════════════ */
 #include "dr_api.h"
+#include "pass.h"
 
 #ifdef WINDOWS
 #include "drwrap.h"
@@ -104,14 +105,14 @@ static void probe_heap_dump(app_pc heap)
                                 0x530, 0x534, 0x538, 0x560 };
     if (heap == NULL)
         return;
-    dr_fprintf(STDERR, "[P.A.S.S.][PROBE]   heap " PIFX ":",
+    PASS_PRINTF( "[P.A.S.S.][PROBE]   heap " PIFX ":",
                (ptr_uint_t)heap);
     for (unsigned k = 0; k < sizeof(offs) / sizeof(offs[0]); k++) {
         ptr_int_t v = 0;
         if (dr_safe_read(heap + offs[k], sizeof(v), &v, NULL))
-            dr_fprintf(STDERR, " +0x%x=" PIFX, offs[k], v);
+            PASS_PRINTF( " +0x%x=" PIFX, offs[k], v);
     }
-    dr_fprintf(STDERR, "\n");
+    PASS_PRINTF( "\n");
 }
 
 static void probe_print_args(int idx, dr_mcontext_t *mc)
@@ -119,7 +120,7 @@ static void probe_print_args(int idx, dr_mcontext_t *mc)
     const probe_ent_t *p = &g_probe_rvas[idx];
     if (idx == 6)   /* findpg: rcx = база сегмента (для seg-форензики) */
         g_b2_last_seg = (uint64_t)(uintptr_t)mc->rcx;
-    dr_fprintf(STDERR, "[P.A.S.S.][PROBE] %s(heap=" PIFX,
+    PASS_PRINTF( "[P.A.S.S.][PROBE] %s(heap=" PIFX,
                p->name, (ptr_uint_t)mc->rcx);
     if (p->is_report) {
         char fmt[120];
@@ -128,18 +129,18 @@ static void probe_print_args(int idx, dr_mcontext_t *mc)
             (void)dr_safe_read((void *)(ptr_uint_t)mc->rdx, sizeof(fmt) - 1,
                                fmt, NULL);
         fmt[sizeof(fmt) - 1] = 0;
-        dr_fprintf(STDERR, " lvl=" PIFX " fmt=\"%s\" a=" PIFX ")",
+        PASS_PRINTF( " lvl=" PIFX " fmt=\"%s\" a=" PIFX ")",
                    (ptr_uint_t)mc->rcx, fmt, (ptr_uint_t)mc->r8);
     } else {
-        dr_fprintf(STDERR, " a1=" PIFX " a2=" PIFX,
+        PASS_PRINTF( " a1=" PIFX " a2=" PIFX,
                    (ptr_uint_t)mc->rdx, (ptr_uint_t)mc->r8);
         if (p->nargs >= 4)
-            dr_fprintf(STDERR, " a3=" PIFX " a4=" PIFX,
+            PASS_PRINTF( " a3=" PIFX " a4=" PIFX,
                        (ptr_uint_t)mc->r9,
                        (ptr_uint_t)mc->xdi); /* rdi = 5-й «аргумент»-остаток */
-        dr_fprintf(STDERR, ")");
+        PASS_PRINTF( ")");
     }
-    dr_fprintf(STDERR, "\n");
+    PASS_PRINTF( "\n");
     /* B-2020: сырые аргументы + retaddr — переотображение конвенций
      * вызовов и граф вызовов (retaddr зонда grow = место аллокации 5085). */
     pass_b2020_prb(p->name,
@@ -178,7 +179,7 @@ static void probe_post(void *wrapcxt, void *user_data, int idx)
     if (nulls >= PROBE_NULL_CAP)
         return;
     dr_atomic_add32_return_sum((volatile int *)&g_probe_nulls[idx], 1);
-    dr_fprintf(STDERR, "[P.A.S.S.][PROBE] %s -> NULL (вызов #%d, отказ #%d)\n",
+    PASS_PRINTF( "[P.A.S.S.][PROBE] %s -> NULL (вызов #%d, отказ #%d)\n",
                g_probe_rvas[idx].name, g_probe_calls[idx], nulls + 1);
     probe_heap_dump((app_pc)(ptr_uint_t)user_data);
     /* B-2020: сегментная форензика на первом отказе segget —
@@ -229,7 +230,7 @@ static void b2p_pre(void *wrapcxt, void **user_data, int idx)
     if (dr_atomic_add32_return_sum((volatile int *)&g_b2p_printed[idx], 1)
         <= B2P_PRINT_CAP) {
         const char *tag = pass_b2022_probe_tag(idx);
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][PROBE2] %s(rcx=" PIFX " rdx=" PIFX
                    " r8=" PIFX " r9=" PIFX ")\n",
                    tag,
@@ -259,7 +260,7 @@ static void b2p_post(void *wrapcxt, void *user_data, int idx)
     if (nulls >= B2P_NULL_CAP)
         return;
     dr_atomic_add32_return_sum((volatile int *)&g_b2p_nulls[idx], 1);
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.][PROBE2] %s -> NULL/false (вызов #%d, отказ #%d)\n",
                pass_b2022_probe_tag(idx),
                g_b2p_calls[idx], nulls + 1);
@@ -306,7 +307,7 @@ static void b3p_pre(void *wrapcxt, void **user_data, int idx)
     if (dr_atomic_add32_return_sum((volatile int *)&g_b3p_printed[idx], 1)
         <= B3P_PRINT_CAP) {
         const char *tag = pass_b2023_probe_tag(idx);
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][PROBE3] %s(rcx=" PIFX " rdx=" PIFX
                    " r8=" PIFX " r9=" PIFX ")\n",
                    tag,
@@ -349,12 +350,12 @@ static void probe_install_for(module_data_t *md)
                      &e_lfanew, NULL) && e_lfanew > 0 && e_lfanew < 0x400)
         (void)dr_safe_read((byte *)md->start + e_lfanew + 8, sizeof(ts),
                            &ts, NULL);
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.] probe-alloc: модуль %s size=0x%llx ts=0x%x"
                " (ожидается 0x%llx для bun 1.4.5 std)\n",
                nm != NULL ? nm : "?", imgsz, ts, BUN145_SIZEOF_IMAGE);
     if (imgsz != BUN145_SIZEOF_IMAGE) {
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.] probe-alloc: SKIPPED — другая сборка bun,"
                    " таблица RVA невалидна (пришли лог — соберу таблицу)\n");
         return;
@@ -366,7 +367,7 @@ static void probe_install_for(module_data_t *md)
         if (drwrap_wrap(fn, g_pre[k], g_post[k]))
             n_ok++;
     }
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.] probe-alloc: %u/%u зондов установлено (B-2019)\n",
                n_ok, (unsigned)PROBE_N);
 
@@ -379,7 +380,7 @@ static void probe_install_for(module_data_t *md)
         unsigned n2 = 0, n2_ok = 0;
         extern int g_no_probe2;
         if (g_no_probe2) {
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[P.A.S.S.] probe-alloc: барьер-зонды B-2022 SKIPPED"
                        " (-noprobe2, бисекция B-2025)\n");
         } else if (ts == (unsigned)BUN145_TIMESTAMP && cnt > 0 && cnt <= B2P_MAX) {
@@ -393,13 +394,13 @@ static void probe_install_for(module_data_t *md)
                 n2++;
             }
         } else if (cnt > 0) {
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[P.A.S.S.] probe-alloc: барьер-зонды B-2022 SKIPPED"
                        " — TimeDateStamp 0x%x != 0x%llx\n",
                        ts, BUN145_TIMESTAMP);
         }
         if (n2 > 0)
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[P.A.S.S.] probe-alloc: %u/%u барьер-зондов mimalloc"
                        " установлено (B-2022)\n", n2_ok, n2);
     }
@@ -415,7 +416,7 @@ static void probe_install_for(module_data_t *md)
         unsigned n3 = 0, n3_ok = 0;
         extern int g_no_probe3;
         if (g_no_probe3) {
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[P.A.S.S.] probe-alloc: init-зонды B-2023 SKIPPED"
                        " (-noprobe3, бисекция B-2025)\n");
         } else if (ts == (unsigned)BUN145_TIMESTAMP && cnt3 > 0 && cnt3 <= B3P_MAX) {
@@ -429,7 +430,7 @@ static void probe_install_for(module_data_t *md)
             }
         }
         if (n3 > 0)
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[P.A.S.S.] probe-alloc: %u/%u зондов init-цепочки"
                        " page-map установлено (B-2023)\n", n3_ok, n3);
     }

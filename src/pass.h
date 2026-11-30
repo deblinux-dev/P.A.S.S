@@ -249,6 +249,20 @@ extern int g_no_probe2;       /* B-2025: -noprobe2 (барьер-зонды B-20
 extern int g_no_probe3;       /* B-2025: -noprobe3 (init-зонды B-2023)    */
 extern int g_do_fuzz;         /* -fuzz: перебор карт рерайтера           */
 extern int g_strace;          /* -strace: трассировка syscall'ов (diag)  */
+extern int g_debug;           /* B-2038: -debug (--debug): полный вывод  */
+
+/* ── B-2038: продакшен-тишина ──
+ * Весь диагностический вывод клиента идёт через PASS_PRINTF: при
+ * --debug / -strace / -verbose>0 это STDERR (как раньше), иначе —
+ * вывод не выполняется вовсе (клиент молчит, пользователь видит
+ * только вывод приложения).                                */
+static int pass_out_dbg(void)
+{
+    return g_debug || g_strace || g_cfg.verbose > 0;
+}
+#define PASS_PRINTF(...) \
+    do { if (pass_out_dbg()) dr_fprintf(STDERR, __VA_ARGS__); } while (0)
+
 extern int g_probe_alloc;     /* -probealloc/-noprobealloc (B-2019); -1=авто */
 extern int g_special_only;    /* -specialonly N: special только для opc N (diag) */
 featset_t exposed_features(void);

@@ -71,6 +71,7 @@
  * RVA. Нарушение = усечение базы и AV внутри клиента.
  * ============================================================ */
 #include "dr_api.h"
+#include "pass.h"
 
 #ifdef WINDOWS
 #include <windows.h>
@@ -123,10 +124,17 @@ static const b23_profile b23_profiles[] = {
 #define PM_ALLOC         (PM_CAP + 0x10000ull)             /* +субмапа0 */
 #define PM_COUNT         ((PM_CAP - 0x38) / 8 + 1)         /* 270330  */
 
-/* ── вывод в консоль (самодостаточно, как в pass_b2022.c) ── */
+/* ── вывод в консоль (самодостаточно, как в pass_b2022.c) ──
+ * B-2038: в продакшене (без --debug/-strace/-verbose) клиент молчит. */
+static int b23_out_enabled(void)
+{
+    extern int g_debug; extern int g_strace; extern pass_config_t g_cfg;
+    return g_debug || g_strace || g_cfg.verbose > 0;
+}
 static void b23_out(const char* s)
 {
     DWORD written = 0;
+    if (!b23_out_enabled()) return;
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s,
               (DWORD)lstrlenA(s), &written, NULL);
 }

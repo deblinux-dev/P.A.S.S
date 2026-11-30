@@ -64,7 +64,7 @@ static bool sc_pre_fix_close_range(void *drcontext, int sysnum)
     flags = dr_syscall_get_param(drcontext, 2);
     if (last - first <= PASS_CLOSE_RANGE_LIMIT)
         return true; /* малый диапазон — честная эмуляция DR */
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.] close_range(%ld..%ld, flags=%ld): диапазон > %d —"
                " fake-success, обход 4G-цикла эмуляции DR (B-2013)%s\n",
                (long)first, (long)last, (long)flags, PASS_CLOSE_RANGE_LIMIT,
@@ -165,7 +165,7 @@ void pass_diag_stack_scan(void *dc)
     mc.flags = DR_MC_INTEGER | DR_MC_CONTROL;
     if (dc == NULL || !dr_get_mcontext(dc, &mc))
         return;
-    dr_fprintf(STDERR, "[P.A.S.S.][STACK] rsp=" PIFX " — кандидаты адресов возврата:\n",
+    PASS_PRINTF( "[P.A.S.S.][STACK] rsp=" PIFX " — кандидаты адресов возврата:\n",
                (ptr_uint_t)mc.xsp);
     for (size_t off = 0; off < 0x4000 && shown < 40; off += 8) {
         app_pc val = NULL;
@@ -179,7 +179,7 @@ void pass_diag_stack_scan(void *dc)
         if (md == NULL)
             continue;
         nm = dr_module_preferred_name(md);
-        dr_fprintf(STDERR, "  [+0x%04x] %s+0x%06x\n",
+        PASS_PRINTF( "  [+0x%04x] %s+0x%06x\n",
                    (unsigned)off, nm != NULL ? nm : "?",
                    (unsigned)(val - md->start));
         shown++;
@@ -213,15 +213,15 @@ static bool mem_utf16_hit(const uint8_t *t, size_t i)
 
 static void oom_print_chunk(const uint8_t *t, size_t n, bool utf16)
 {
-    dr_fprintf(STDERR, "[P.A.S.S.][OOM] запись: \"");
+    PASS_PRINTF( "[P.A.S.S.][OOM] запись: \"");
     if (!utf16) {
         for (size_t k = 0; k < n && k < 64; k++)
-            dr_fprintf(STDERR, "%c", (t[k] >= 0x20 && t[k] < 0x7f) ? t[k] : '.');
+            PASS_PRINTF( "%c", (t[k] >= 0x20 && t[k] < 0x7f) ? t[k] : '.');
     } else {
         for (size_t k = 0; k + 1 < n && k / 2 < 64; k += 2)
-            dr_fprintf(STDERR, "%c", (t[k] >= 0x20 && t[k] < 0x7f) ? t[k] : '.');
+            PASS_PRINTF( "%c", (t[k] >= 0x20 && t[k] < 0x7f) ? t[k] : '.');
     }
-    dr_fprintf(STDERR, "\"\n");
+    PASS_PRINTF( "\"\n");
 }
 
 /* ── B-2018: зонд IsProcessorFeaturePresent ──
@@ -264,7 +264,7 @@ static void ifp_post(void *wrapc, void *user_data)
             return;
     if (g_ifp_n < 32) {
         g_ifp_codes[g_ifp_n++] = (int)code;
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][IFP] IsProcessorFeaturePresent(%d) -> %d"
                    " (нативный ответ; KUSER_SHARED_DATA не спуфится CPUID-хуком)\n",
                    (int)code, (int)res);
@@ -280,7 +280,7 @@ void pass_ifp_probe_install(void)
     int n = 0;
     extern int g_no_ifp; /* B-2025: -noifp (бисекция краша drwrap) */
     if (g_no_ifp) {
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.] IFP-зонд SKIPPED (-noifp, бисекция B-2025)\n");
         return;
     }
@@ -291,7 +291,7 @@ void pass_ifp_probe_install(void)
     if (a2 != NULL && a2 != a1 && drwrap_wrap(a2, ifp_pre, ifp_post))
         n++;
     if (n > 0)
-        dr_fprintf(STDERR, "[P.A.S.S.] IFP-зонд установлен x%d (B-2018)\n", n);
+        PASS_PRINTF( "[P.A.S.S.] IFP-зонд установлен x%d (B-2018)\n", n);
 }
 
 /* ── B-2030: спуф IsProcessorFeaturePresent (продолжение B-2018) ──
@@ -367,7 +367,7 @@ static BOOLEAN WINAPI pass_IFP_repl(unsigned long code)
         dr_fprintf(g_ifp_logf, "IFP(%lu) native=0 spoofed=1\n", code);
     if (g_ifp_spoof_n < 30) {
         g_ifp_spoof_n++;
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][IFP] spoof IFP(%lu) -> TRUE (exposed, B-2030)\n",
                    code);
     }
@@ -388,7 +388,7 @@ void pass_ifp_spoof_install(void)
     g_pfn_RtlIFP = (BOOLEAN (WINAPI *)(unsigned long))
         (void *)GetProcAddress(ntd, "RtlIsProcessorFeaturePresent");
     if (g_pfn_RtlIFP == NULL) {
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.] IFP-spoof SKIPPED: нет ntdll!RtlIsProcessor"
                    "FeaturePresent\n");
         return;
@@ -410,7 +410,7 @@ void pass_ifp_spoof_install(void)
     if (a3 != NULL && a3 != a1 && a3 != a2 &&
         drwrap_replace(a3, (void *)pass_IFP_repl, false))
         n++;
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.] IFP-spoof замен x%d (B-2030: PF38 SSE4.2/PF39 AVX/"
                "PF40 AVX2/PF60 BMI2 добавляются по exposed_features)\n", n);
     if (g_ifp_logf != INVALID_FILE)
@@ -481,7 +481,7 @@ static bool nt_raise_swallow(void *drcontext, ptr_int_t excrec)
     /* B-2015: печать ВСЕГДА (не verbose-гейт) — это ЖИЗНЕННО важные события
      * (без них процесс умирает); кап 50 строк — thread-name бывает пачками. */
     if (g_n_raise_swallowed < 50)
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.] swallow RaiseException 0x%08x "
                    "(thread-name/ODS — нативно глотается raiser'ом)\n", code);
     g_n_raise_swallowed++;
@@ -505,7 +505,7 @@ static bool sc_pre(void *drcontext, int sysnum)
         int q;
         for (q = 0; q < 6; q++)
             p[q] = dr_syscall_get_param(drcontext, q);
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][SIVM] handle=%p class=%d count=%d "
                    "info=%p size=%llu flags=%llu\n",
                    (void *)(uintptr_t)p[0], (int)p[1], (int)p[2],
@@ -515,7 +515,7 @@ static bool sc_pre(void *drcontext, int sysnum)
             uint64_t e[2];
             if (p[3] != 0 &&
                 dr_safe_read((void *)(uintptr_t)(p[3] + 16 * q), 16, e, NULL))
-                dr_fprintf(STDERR,
+                PASS_PRINTF(
                            "[P.A.S.S.][SIVM]   info[%d]={base=0x%llx,"
                            " size=0x%llx}\n",
                            q, (unsigned long long)e[0],
@@ -531,7 +531,7 @@ static bool sc_pre(void *drcontext, int sysnum)
                     uint64_t v;
                     if (dr_safe_read((void *)(uintptr_t)(mc.xsp + 8 * k),
                                      8, &v, NULL))
-                        dr_fprintf(STDERR,
+                        PASS_PRINTF(
                                    "[P.A.S.S.][SIVM]   stack[%d]@rsp+%02x"
                                    " = 0x%llx\n",
                                    k, 8 * k, (unsigned long long)v);
@@ -632,14 +632,14 @@ static bool sc_pre(void *drcontext, int sysnum)
                             any = true;
                             j += utf16 ? 2 : 1;
                         }
-                        dr_fprintf(STDERR,
+                        PASS_PRINTF(
                             "[P.A.S.S.][OOM] паника 'memory allocation of N bytes"
                             " failed' поймана В ЗАПИСИ (fastfail обходит"
                             " обработчики — это последнее окно; SC %d, %s):\n",
                             sysnum, utf16 ? "UTF-16LE" : "ASCII");
                         oom_print_chunk(tmp + i, n - i, utf16);
                         if (any)
-                            dr_fprintf(STDERR,
+                            PASS_PRINTF(
                                 "[P.A.S.S.][OOM] запрошенный размер: %llu\n", sz);
                         pass_b2020_oom_dump();   /* B-2020: кольцо бит-опов + дизасм-байты */
                         pass_diag_stack_scan(drcontext);
@@ -662,7 +662,7 @@ static bool sc_pre(void *drcontext, int sysnum)
         ptr_int_t code = dr_syscall_get_param(drcontext, 1);
         if ((h == -1 || h == -2) && term_dumps < 2) {
             term_dumps++;
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[P.A.S.S.][EXIT] NtTerminateProcess(self, %p) —"
                        " дамп перед смертью:\n", (void *)code);
             pass_diag_stack_scan(drcontext);
@@ -705,9 +705,9 @@ static bool sc_pre(void *drcontext, int sysnum)
         const char *nm = nt_name(sysnum);
         thread_id_t tid = dr_get_thread_id(drcontext);
         if (nm != NULL)
-            dr_fprintf(STDERR, "[T%d|SC %d %s] %p %p %p\n", tid, sysnum, nm, a0, a1, a2);
+            PASS_PRINTF( "[T%d|SC %d %s] %p %p %p\n", tid, sysnum, nm, a0, a1, a2);
         else
-            dr_fprintf(STDERR, "[T%d|SC %d] %p %p %p\n", tid, sysnum, a0, a1, a2);
+            PASS_PRINTF( "[T%d|SC %d] %p %p %p\n", tid, sysnum, a0, a1, a2);
     }
     /* B-2018: расшифровка аллокационной семьи — дерефы размеров/защиты.
      * Без этого по [SC 118/24] не видно, ЧТО резервирует mimalloc
@@ -726,7 +726,7 @@ static bool sc_pre(void *drcontext, int sysnum)
             /* NtFreeVirtualMemory(P, *BaseAddress, *RegionSize, FreeType) */
             if (p2 >= 0x10000)
                 (void)dr_safe_read((void *)p2, sizeof(sz), &sz, NULL);
-            dr_fprintf(STDERR, "[SC %d ·] base=%p sz=%p type=%p\n",
+            PASS_PRINTF( "[SC %d ·] base=%p sz=%p type=%p\n",
                        sysnum, (void *)base, (void *)sz,
                        (void *)(p3 & 0xffffffff));
         } else if (sysnum == 118) {
@@ -739,7 +739,7 @@ static bool sc_pre(void *drcontext, int sysnum)
              * половины слотов — мусор соседних данных). */
             if (p2 >= 0x10000)
                 (void)dr_safe_read((void *)p2, sizeof(sz), &sz, NULL);
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[SC %d ·] base=%p size=%p type=%p prot=%p\n",
                        sysnum, (void *)base, (void *)sz,
                        (void *)(p3 & 0xffffffff), (void *)(p4 & 0xffffffff));
@@ -757,12 +757,12 @@ static bool sc_pre(void *drcontext, int sysnum)
                  * Старшие dword слотов stack-аргументов протухшие
                  * (32-битная запись не чистит верх qword) — маскируем,
                  * как в SC 118. */
-                dr_fprintf(STDERR,
+                PASS_PRINTF(
                            "[SC %d ·] base=%p size=%p newprot=%p oldprot_ptr=%p\n",
                            sysnum, (void *)base, (void *)sz,
                            (void *)(p3 & 0xffffffff), (void *)p4);
             } else {
-                dr_fprintf(STDERR,
+                PASS_PRINTF(
                            "[SC %d ·] base=%p size=%p type=%p prot=%p\n",
                            sysnum, (void *)base, (void *)sz,
                            (void *)(p4 & 0xffffffff), (void *)(p5 & 0xffffffff));
@@ -774,24 +774,24 @@ static bool sc_pre(void *drcontext, int sysnum)
     return true;
 #else
     if (sysnum == 1 /*write*/ || sysnum == 20 /*writev*/) {
-        dr_fprintf(STDERR, "[SC %d] %p %p %p", sysnum, a0, a1, a2);
+        PASS_PRINTF( "[SC %d] %p %p %p", sysnum, a0, a1, a2);
         if (sysnum == 1 && (a0 == 1 || a0 == 2) && a1 && a2 && a2 <= 128) {            uint8_t tmp[128];
             size_t n = (size_t)a2;
             if (dr_safe_read((void *)a1, n, tmp, NULL)) {
-                dr_fprintf(STDERR, " \"");
+                PASS_PRINTF( " \"");
                 for (size_t i = 0; i < n; i++) {
                     uint8_t c = tmp[i];
-                    if (c == '\n')      dr_fprintf(STDERR, "\\n");
-                    else if (c == '\t') dr_fprintf(STDERR, "\\t");
-                    else if (c >= 0x20 && c < 0x7f) dr_fprintf(STDERR, "%c", c);
-                    else                dr_fprintf(STDERR, "\\x%02x", c);
+                    if (c == '\n')      PASS_PRINTF( "\\n");
+                    else if (c == '\t') PASS_PRINTF( "\\t");
+                    else if (c >= 0x20 && c < 0x7f) PASS_PRINTF( "%c", c);
+                    else                PASS_PRINTF( "\\x%02x", c);
                 }
-                dr_fprintf(STDERR, "\"");
+                PASS_PRINTF( "\"");
             } else {
-                dr_fprintf(STDERR, " <unreadable>");
+                PASS_PRINTF( " <unreadable>");
             }
         }
-        dr_fprintf(STDERR, "\n");
+        PASS_PRINTF( "\n");
         return true;
     }
     /* B-2014: execve — печатаем путь и argv (spawn-циклы Godot/bun) */
@@ -799,21 +799,21 @@ static bool sc_pre(void *drcontext, int sysnum)
         char pbuf[128];
         if (a0 && dr_safe_read((void *)a0, sizeof(pbuf), pbuf, NULL)) {
             pbuf[sizeof(pbuf) - 1] = 0;
-            dr_fprintf(STDERR, "[SC 59 execve] \"%s\" argv:", pbuf);
+            PASS_PRINTF( "[SC 59 execve] \"%s\" argv:", pbuf);
             char *av[8];
             dr_safe_read((void *)a1, sizeof(av), av, NULL);
             for (int k = 0; k < 8 && av[k]; k++) {
                 char ab[96];
                 if (dr_safe_read(av[k], sizeof(ab), ab, NULL)) {
                     ab[sizeof(ab) - 1] = 0;
-                    dr_fprintf(STDERR, " [%s]", ab);
+                    PASS_PRINTF( " [%s]", ab);
                 }
             }
-            dr_fprintf(STDERR, "\n");
+            PASS_PRINTF( "\n");
         }
     }
     /* компактный поток прочих syscall'ов */
-    dr_fprintf(STDERR, "[SC %d] %p %p %p\n", sysnum, a0, a1, a2);
+    PASS_PRINTF( "[SC %d] %p %p %p\n", sysnum, a0, a1, a2);
     return true;
 #endif /* WINDOWS/Linux-разводка печати */
 }
@@ -835,7 +835,7 @@ static void sc_post(void *drcontext, int sysnum)
             thc_log++;
             if (md != NULL) {
                 const char *nm = dr_module_preferred_name(md);
-                dr_fprintf(STDERR,
+                PASS_PRINTF(
                            "[P.A.S.S.][THX] NtCreateThreadEx: start=%s+0x%06x"
                            " ctx=%p\n",
                            nm != NULL ? nm : "?",
@@ -843,7 +843,7 @@ static void sc_post(void *drcontext, int sysnum)
                            (void *)(uintptr_t)ctx);
                 dr_free_module_data(md);
             } else {
-                dr_fprintf(STDERR,
+                PASS_PRINTF(
                            "[P.A.S.S.][THX] NtCreateThreadEx: start=%p"
                            " ctx=%p (вне модулей)\n",
                            (void *)(uintptr_t)start, (void *)(uintptr_t)ctx);
@@ -859,13 +859,13 @@ static void sc_post(void *drcontext, int sysnum)
 #ifdef LINUX
     if (sysnum == 1 || sysnum == 20 || sysnum == 231 /*exit_group*/ ||
         sysnum == 232 /*exit*/ || sysnum == 60)
-        dr_fprintf(STDERR, "[SC %d ->] %p\n", sysnum, res);
+        PASS_PRINTF( "[SC %d ->] %p\n", sysnum, res);
 #else
     /* B-2015: NTSTATUS аллокационного семейства — диагноз Zig-паники
      * «memory allocation of N bytes failed»: видно, КАКОЙ VirtualAlloc
      * и С КАКИМ статусом отказал (0xC0000017 = NO_MEMORY и т.п.). */
     if (nt_status_interesting(sysnum))
-        dr_fprintf(STDERR, "[T%d|SC %d ->] %p (%s)\n", dr_get_thread_id(drcontext),
+        PASS_PRINTF( "[T%d|SC %d ->] %p (%s)\n", dr_get_thread_id(drcontext),
                    sysnum, res, (res == 0) ? "STATUS_SUCCESS" : "FAIL");
     /* B-2019: фактическая база результата аллокационного семейства.
      * Для SC 24/118 — куда встал резерв/коммит (у B-2018 было видно
@@ -878,7 +878,7 @@ static void sc_post(void *drcontext, int sysnum)
         ptr_int_t out = 0;
         if (p1 >= 0x10000 &&
             dr_safe_read((void *)p1, sizeof(out), &out, NULL) && out != 0)
-            dr_fprintf(STDERR, "[SC %d retbase] %p\n", sysnum, (void *)out);
+            PASS_PRINTF( "[SC %d retbase] %p\n", sysnum, (void *)out);
         /* B-2020: коммит страницы сегмента (запрошенный size 0x10000,
          * база вида segbase+0x…0000) — адрес для seg-форензики на
 n         * отказе segget (pass_b2020.c) */

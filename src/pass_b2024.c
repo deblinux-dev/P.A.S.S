@@ -62,6 +62,8 @@
  * усечение базы и AV внутри клиента.
  * ============================================================ */
 #include "dr_api.h"
+#include "drmgr.h"
+#include "pass.h"
 
 #ifdef WINDOWS
 #include <windows.h>
@@ -120,7 +122,7 @@ static void b24_repair_index(uint64_t meta, uint64_t mask)
     if (!dr_safe_write((void*)(uintptr_t)meta, nbytes, buf, NULL)) return;
     unsigned n = ++g_b24_repaired;
     if (n <= 64)
-        dr_fprintf(STDERR, "[P.A.S.S.][SPINW] index repaired #%u meta=%llx len=%llu\n",
+        PASS_PRINTF( "[P.A.S.S.][SPINW] index repaired #%u meta=%llx len=%llu\n",
                    n, (unsigned long long)meta, (unsigned long long)len);
 }
 
@@ -156,11 +158,11 @@ static void b24_round(int round)
     char b1[72], b2[72], b3[72], b4[72], b5[72], b6[72], b7[72];
     int ok = dr_suspend_all_other_threads(&dcs, &n, &flags);
     if (!ok && (dcs == NULL || n == 0)) {
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][SPINW] такт %d: suspend FAILED\n", round);
         return;
     }
-    dr_fprintf(STDERR, "[P.A.S.S.][SPINW] ── такт %d: потоков=%u\n",
+    PASS_PRINTF( "[P.A.S.S.][SPINW] ── такт %d: потоков=%u\n",
                round, n);
 
     /* состояние page-map/init — каждый такт (эволюция pmstate!) */
@@ -193,7 +195,7 @@ static void b24_round(int round)
         b24_pc(b2, sizeof(b2), pm);
         b24_pc(b3, sizeof(b3), fl);
         b24_pc(b4, sizeof(b4), lk);
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][SPINW] pmmap: map=%s cnt=%llu cap=%llu"
                    " nnsub=%llu/%llu pmstate=%s flag=%s lock=%s\n",
                    b1, cnt, cap, nn, scanned, b2, b3, b4);
@@ -209,7 +211,7 @@ static void b24_round(int round)
         mc.size = sizeof(mc);
         mc.flags = DR_MC_ALL;
         if (!dr_get_mcontext(dcs[i], &mc)) {
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[P.A.S.S.][SPINW] tid=%llu: mcontext FAILED\n",
                        (unsigned long long)tid);
             continue;
@@ -223,7 +225,7 @@ static void b24_round(int round)
         b24_pc(b5, sizeof(b5), (uint64_t)(uintptr_t)mc.xax);
         b24_pc(b6, sizeof(b6), (uint64_t)(uintptr_t)mc.r8);
         b24_pc(b7, sizeof(b7), (uint64_t)(uintptr_t)mc.xsp);
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][SPINW] tid=%llu pc=%s w=%d tag=%s"
                    " rcx=%s rdx=%s rax=%s r8=%s rsp=%s"
                    " rsi=%llx rdi=%llx rbx=%llx r10=%llx r12=%llx r13=%llx\n",
@@ -232,18 +234,18 @@ static void b24_round(int round)
                    (unsigned long long)mc.xsi, (unsigned long long)mc.xdi,
                    (unsigned long long)mc.xbx, (unsigned long long)mc.r10,
                    (unsigned long long)mc.r12, (unsigned long long)mc.r13);
-        dr_fprintf(STDERR, "[P.A.S.S.][SPINW]   ст:");
+        PASS_PRINTF( "[P.A.S.S.][SPINW]   ст:");
         for (int q = 0; q < B24_STACK_Q; q++) {
             uint64_t v = 0;
             if (dr_safe_read((void*)(uintptr_t)(mc.xsp + (size_t)q * 8),
                              sizeof(v), &v, NULL)) {
                 b24_pc(b1, sizeof(b1), v);
-                dr_fprintf(STDERR, " %s", b1);
+                PASS_PRINTF( " %s", b1);
             } else {
-                dr_fprintf(STDERR, " ?");
+                PASS_PRINTF( " ?");
             }
         }
-        dr_fprintf(STDERR, "\n");
+        PASS_PRINTF( "\n");
         /* diag: повтор PC в bun — дамп 256 байт по r10 (метаданные
          * хеш-групп спин-лупа) и по rsi/rdi.                      */
         if (g_b24_bun_base != 0 &&
@@ -293,16 +295,16 @@ static void b24_round(int round)
                     else if (rd == 1) a = (uint64_t)(uintptr_t)mc.xbx;
                     else a = (uint64_t)(uintptr_t)mc.xcx;
                     if (a == 0) continue;
-                    dr_fprintf(STDERR, "[P.A.S.S.][SPINW]   dump@%s:", nm[rd]);
+                    PASS_PRINTF( "[P.A.S.S.][SPINW]   dump@%s:", nm[rd]);
                     for (int q = 0; q < 144; q++) {
                         unsigned char b = 0;
                         if (dr_safe_read((void*)(uintptr_t)(a + q),
                                          1, &b, NULL))
-                            dr_fprintf(STDERR, " %02x", b);
+                            PASS_PRINTF( " %02x", b);
                         else
-                            dr_fprintf(STDERR, " ??");
+                            PASS_PRINTF( " ??");
                     }
-                    dr_fprintf(STDERR, "\n");
+                    PASS_PRINTF( "\n");
                 }
             }
             g_b24_last_pc = (uint64_t)(uintptr_t)mc.pc;
@@ -323,7 +325,7 @@ static void b24_sampler(void *arg)
          d += B24_DELAY_CHUNK)
         dr_sleep(B24_DELAY_CHUNK);
     if (g_b24_stop) return;
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.][SPINW] B-2025: сэмплинг начат (задержка старта"
                " %ldмс)\n", g_b24_delay_ms);
     for (int r = 1; r <= B24_ROUNDS && !g_b24_stop; r++) {
@@ -331,7 +333,7 @@ static void b24_sampler(void *arg)
         if (g_b24_stop) break;
         b24_round(r);
     }
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.][SPINW] B-2024: сэмплинг завершён"
                " (лимит %d тактов либо выход процесса)\n", B24_ROUNDS);
 }
@@ -377,15 +379,15 @@ void pass_b2024_spinwatch_start(long interval_ms, long delay_ms)
     if (delay_ms < 0)     delay_ms = 0;
     if (delay_ms > 60000) delay_ms = 60000;
     g_b24_delay_ms = delay_ms;
-    dr_register_exit_event(b24_exit_cb);
+    drmgr_register_exit_event(b24_exit_cb);
     if (dr_create_client_thread(b24_sampler, NULL))
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][SPINW] B-2024: сэмплер запущен"
                    " (интервал=%ldмс, тактов<=%d; w: APP/CACHE/LIB/CLIENT"
                    " — номер, tag=app-PC фрагмента для CACHE)\n",
                    interval_ms, B24_ROUNDS);
     else
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][SPINW] B-2024: dr_create_client_thread"
                    " FAILED — сэмплера не будет\n");
 }

@@ -288,7 +288,7 @@ static void put_gpr_val(estate_t *st, opnd_t o, uint64_t val)
         default: tmp = val; break;
         }
         if (g_cfg.verbose >= 4)
-            dr_fprintf(STDERR, "[P.A.S.S.][MEMW] " PIFX " <- %02x (sz %d)\n",
+            PASS_PRINTF( "[P.A.S.S.][MEMW] " PIFX " <- %02x (sz %d)\n",
                        (ptr_uint_t)a, (unsigned)(val & 0xFF),
                        (int)opnd_get_size(o));
         emu_safe_write(st, a, &tmp, n);
@@ -1748,11 +1748,11 @@ static void string_op(estate_t *st, emu_desc_t *d, int is_estr, int is_stri)
     }
 
     if (g_cfg.verbose >= 3) {
-        dr_fprintf(STDERR, "[ISTR] opc=%d imm=%02x len1=%d len2=%d A=", d->opc, imm, len1, len2);
-        for (int q = 0; q < 16; q++) dr_fprintf(STDERR, "%02x", a[q]);
-        dr_fprintf(STDERR, " B=");
-        for (int q = 0; q < 16; q++) dr_fprintf(STDERR, "%02x", b[q]);
-        dr_fprintf(STDERR, "\n");
+        PASS_PRINTF( "[ISTR] opc=%d imm=%02x len1=%d len2=%d A=", d->opc, imm, len1, len2);
+        for (int q = 0; q < 16; q++) PASS_PRINTF( "%02x", a[q]);
+        PASS_PRINTF( " B=");
+        for (int q = 0; q < 16; q++) PASS_PRINTF( "%02x", b[q]);
+        PASS_PRINTF( "\n");
     }
 
     /* BoolRes[j][i]: SRC2[j] против SRC1[i], форсинг по валидности
@@ -1810,9 +1810,9 @@ static void string_op(estate_t *st, emu_desc_t *d, int is_estr, int is_stri)
     }
 
     if (g_cfg.verbose >= 3) {
-        dr_fprintf(STDERR, "[ISTR] R1=");
-        for (int i = 0; i < ne; i++) dr_fprintf(STDERR, "%d", R1[i]);
-        dr_fprintf(STDERR, "\n");
+        PASS_PRINTF( "[ISTR] R1=");
+        for (int i = 0; i < ne; i++) PASS_PRINTF( "%d", R1[i]);
+        PASS_PRINTF( "\n");
     }
 
     /* IntRes2: полярность (SDM Table 4-4) */
@@ -1836,9 +1836,9 @@ static void string_op(estate_t *st, emu_desc_t *d, int is_estr, int is_stri)
     for (int i = 0; i < ne; i++) if (R2[i]) anyb = 1;
 
     if (g_cfg.verbose >= 3) {
-        dr_fprintf(STDERR, "[ISTR] R2=");
-        for (int i = 0; i < ne; i++) dr_fprintf(STDERR, "%d", R2[i]);
-        dr_fprintf(STDERR, "\n");
+        PASS_PRINTF( "[ISTR] R2=");
+        for (int i = 0; i < ne; i++) PASS_PRINTF( "%d", R2[i]);
+        PASS_PRINTF( "\n");
     }
 
     uint32_t fl = 0;
@@ -1857,7 +1857,7 @@ static void string_op(estate_t *st, emu_desc_t *d, int is_estr, int is_stri)
                 if (R2[i]) { idx = i; break; }
         }
         if (g_cfg.verbose >= 3)
-            dr_fprintf(STDERR, "[ISTR] -> ECX=%d\n", idx);
+            PASS_PRINTF( "[ISTR] -> ECX=%d\n", idx);
         *EG(st, 1) = (uint64_t)(uint32_t)idx;  /* ECX, нулевое расширение */
     } else {
         /* XMM0 = выходная маска */
@@ -1945,7 +1945,7 @@ static void gpr_bzhi(estate_t *st, emu_desc_t *d)
     else res = idx ? (src & ((1ull << idx) - 1)) : 0;
     put_gpr_val(st, d->dsts[0], res);
     if (g_cfg.verbose >= 4)
-        dr_fprintf(STDERR, "[P.A.S.S.] bzhi: src=%016llx idx=%d w=%d -> res=%016llx\n",
+        PASS_PRINTF( "[P.A.S.S.] bzhi: src=%016llx idx=%d w=%d -> res=%016llx\n",
                    (unsigned long long)src, (int)idx, width, (unsigned long long)res);
     /* B-2010: PF у bzhi реальный Intel пишет 0 (t_bmi2), не чётность */
     flags_arith_k(st, res, (width == 32) ? 0xFFFFFFFFull : ~0ull, (int)cf, 0, FPZ);
@@ -2270,7 +2270,7 @@ static int fma_is_pd(int opc)
  * опкода, как у ловушки UNENCODABLE.                             */
 void emu_stub_unsupported(emu_desc_t *d)
 {
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.] СТАБ: emu вернула 0 (opc=%d, "
                "необработанный опкод добрался до generic-стаба) — "
                "громкая остановка (гард тихого пропуска §7.3)\n",
@@ -2317,20 +2317,20 @@ int emu_generic(emu_desc_t *d)
      * Цель: поймать, ГДЕ портится значение (например, JSValue возврата
      * JSC-builtin'ов в rax).                                     */
     if (g_cfg.verbose >= 5 && buf0 != NULL) {
-        dr_fprintf(STDERR, "[EMU %04d] opc=%d pre:", emu_seq++, d->opc);
+        PASS_PRINTF( "[EMU %04d] opc=%d pre:", emu_seq++, d->opc);
         for (int i = 0; i < 16; i++)
-            dr_fprintf(STDERR, " %016llx",
+            PASS_PRINTF( " %016llx",
                        (unsigned long long)*(uint64_t *)(buf0 + BUF_GPR(i)));
-        dr_fprintf(STDERR, " fl=%08x\n",
+        PASS_PRINTF( " fl=%08x\n",
                    (unsigned)*(uint32_t *)(buf0 + BUF_FLAGS));
     }
     int rc = emu_generic_impl(d);
     if (g_cfg.verbose >= 5 && buf0 != NULL) {
-        dr_fprintf(STDERR, "[EMU %04d] opc=%d post:", emu_seq - 1, d->opc);
+        PASS_PRINTF( "[EMU %04d] opc=%d post:", emu_seq - 1, d->opc);
         for (int i = 0; i < 16; i++)
-            dr_fprintf(STDERR, " %016llx",
+            PASS_PRINTF( " %016llx",
                        (unsigned long long)*(uint64_t *)(buf0 + BUF_GPR(i)));
-        dr_fprintf(STDERR, " fl=%08x rc=%d\n",
+        PASS_PRINTF( " fl=%08x rc=%d\n",
                    (unsigned)*(uint32_t *)(buf0 + BUF_FLAGS), rc);
     }
     /* §7.3: код возврата — в BUF_RC. rax после clean call с fp=1
@@ -2345,7 +2345,7 @@ int emu_generic(emu_desc_t *d)
     }
     if (getenv("PASS_EXCLOG") != NULL && buf0 != NULL &&
         *(uint64_t *)(buf0 + BUF_TG) != 0)
-        dr_fprintf(STDERR, "[EMUFLT] opc=%d addr=" PIFX " w=%d\n",
+        PASS_PRINTF( "[EMUFLT] opc=%d addr=" PIFX " w=%d\n",
                    d->opc,
                    (ptr_uint_t)*(uint64_t *)(buf0 + BUF_FAULT),
                    (int)(*(uint64_t *)(buf0 + BUF_TG) >> 1));
@@ -2382,32 +2382,32 @@ void pass_diag_dump(const char *why, void *dc)
     unsigned idx, ring_n;
     pass_diag_ring_get(dc, &ring_opc, &ring_pc, &idx, &ring_n);
     unsigned base = idx & (GENERIC_RING_N - 1);
-    dr_fprintf(STDERR, "[P.A.S.S.][DIAG] %s — последние generic-опы%s:\n", why,
+    PASS_PRINTF( "[P.A.S.S.][DIAG] %s — последние generic-опы%s:\n", why,
                ring_n == 0 ? "" : " (общее кольцо)");
     /* хронологический порядок: от старого к новому */
     unsigned n = (idx < GENERIC_RING_N) ? idx : GENERIC_RING_N;
     for (unsigned k = 0; k < n; k++) {
         unsigned i = (base + GENERIC_RING_N - n + k) & (GENERIC_RING_N - 1);
-        dr_fprintf(STDERR, " %s", (k % 4 == 0) ? "  " : "");
+        PASS_PRINTF( " %s", (k % 4 == 0) ? "  " : "");
         /* B-2017: печатаем модуль+RVA — дамп сразу привязан к коду */
         app_pc pc = ring_pc[i];
         module_data_t *md = (pc != NULL) ? dr_lookup_module(pc) : NULL;
         if (md != NULL) {
             const char *nm = dr_module_preferred_name(md);
-            dr_fprintf(STDERR, "op#%d@%s+0x%08x", ring_opc[i],
+            PASS_PRINTF( "op#%d@%s+0x%08x", ring_opc[i],
                        (nm != NULL) ? nm : "?",
                        (unsigned)(pc - md->start));
             dr_free_module_data(md);
         } else {
-            dr_fprintf(STDERR, "op#%d@%p", ring_opc[i], pc);
+            PASS_PRINTF( "op#%d@%p", ring_opc[i], pc);
         }
     }
-    dr_fprintf(STDERR, "\n");
+    PASS_PRINTF( "\n");
     (void)ring_n;
     /* топ-10 по счётчикам */
     {
         int taken[10] = { 0 };
-        dr_fprintf(STDERR, "[P.A.S.S.][DIAG] top generic:");
+        PASS_PRINTF( "[P.A.S.S.][DIAG] top generic:");
         for (int t = 0; t < 10; t++) {
             int best = -1;
             for (int k2 = 0; k2 < OPC_MAX; k2++) {
@@ -2419,11 +2419,11 @@ void pass_diag_dump(const char *why, void *dc)
             }
             if (best < 0) break;
             taken[t] = best;
-            dr_fprintf(STDERR, " op#%d=%u", best, g_stat_generic[best]);
+            PASS_PRINTF( " op#%d=%u", best, g_stat_generic[best]);
         }
-        dr_fprintf(STDERR, "\n");
+        PASS_PRINTF( "\n");
     }
-    dr_fprintf(STDERR, "[P.A.S.S.][DIAG] bb=%u inline_rwsq=%u generic=%llu\n",
+    PASS_PRINTF( "[P.A.S.S.][DIAG] bb=%u inline_rwsq=%u generic=%llu\n",
                g_stat_bbs, g_bb_rwseq, (unsigned long long)g_dyn_generic);
     if (dc != NULL) {
         dr_mcontext_t mc;
@@ -2431,7 +2431,7 @@ void pass_diag_dump(const char *why, void *dc)
         mc.size = sizeof(mc);
         mc.flags = DR_MC_INTEGER | DR_MC_CONTROL;
         if (dr_get_mcontext(dc, &mc)) {
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "  rax=" PIFX " rbx=" PIFX " rcx=" PIFX " rdx=" PIFX "\n"
                        "  rsi=" PIFX " rdi=" PIFX " rbp=" PIFX " rsp=" PIFX "\n"
                        "   r8=" PIFX "  r9=" PIFX " r10=" PIFX " r11=" PIFX "\n"
@@ -2480,7 +2480,7 @@ int emu_generic_impl(emu_desc_t *d)
                     if (memcmp(st.buf + BUF_XMM(k), &mc.simd[k], 16) != 0) {
                         const uint8_t *bv = st.buf + BUF_XMM(k);
                         const uint8_t *mv = (const uint8_t *)&mc.simd[k];
-                        dr_fprintf(STDERR,
+                        PASS_PRINTF(
                                    "[CMPBUF] opc=%d MISMATCH xmm%d\n"
                                    "  BUF: %02x%02x%02x%02x%02x%02x%02x%02x"
                                    "%02x%02x%02x%02x%02x%02x%02x%02x\n"
@@ -2501,21 +2501,21 @@ int emu_generic_impl(emu_desc_t *d)
     /* §6.24: прогресс-счётчик — отличить «медленно, но работает» от
      * бесконечного цикла: растёт — идёт работа, стоит — зацикливание */
     if (g_cfg.verbose >= 1 && (g_dyn_generic % 500000) == 0)
-        dr_fprintf(STDERR, "[P.A.S.S.] generic: %llu эмуляций\n",
+        PASS_PRINTF( "[P.A.S.S.] generic: %llu эмуляций\n",
                    (unsigned long long)g_dyn_generic);
     if (g_cfg.verbose >= 5) {
-        dr_fprintf(STDERR, "[P.A.S.S.][BUF] opc=%d xmm0-3:", d->opc);
+        PASS_PRINTF( "[P.A.S.S.][BUF] opc=%d xmm0-3:", d->opc);
         for (int k = 0; k < 4; k++) {
             const uint8_t *b = st.buf + BUF_XMM(k);
-            dr_fprintf(STDERR, " %02x%02x%02x%02x", b[0], b[1], b[2], b[3]);
+            PASS_PRINTF( " %02x%02x%02x%02x", b[0], b[1], b[2], b[3]);
         }
-        dr_fprintf(STDERR, " xmm6:");
+        PASS_PRINTF( " xmm6:");
         {
             const uint8_t *b = st.buf + BUF_XMM(6);
-            dr_fprintf(STDERR, " %02x%02x%02x%02x%02x%02x%02x%02x",
+            PASS_PRINTF( " %02x%02x%02x%02x%02x%02x%02x%02x",
                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
         }
-        dr_fprintf(STDERR, "\n");
+        PASS_PRINTF( "\n");
     }
     uint8_t t1[16], t2[16], imm = 0;
     /* §7.3 run #106 (E): imm может стоять НЕ последним в srcs! DR
@@ -2888,7 +2888,7 @@ int emu_generic_impl(emu_desc_t *d)
         uint8_t D[32], elem[8] = {0};
         int esz;
         if (g_cfg.verbose >= 3)
-            dr_fprintf(STDERR, "[P.A.S.S.][BC] opc=%d nsrc=%d mem=%d vex=%d is_ymm=%d\n",
+            PASS_PRINTF( "[P.A.S.S.][BC] opc=%d nsrc=%d mem=%d vex=%d is_ymm=%d\n",
                        d->opc, d->nsrc, opnd_is_memory_reference(s0),
                        d->is_vex, d->is_ymm);
         switch (d->opc) {
@@ -2901,7 +2901,7 @@ int emu_generic_impl(emu_desc_t *d)
             /* только ymm-форма с m128 (SDM): иначе — в trap громко */
             if (!d->is_ymm || !opnd_is_memory_reference(s0)) {
                 if (g_cfg.verbose >= 3)
-                    dr_fprintf(STDERR, "[P.A.S.S.][BC] f128/i128 отказ: is_ymm=%d mem=%d\n",
+                    PASS_PRINTF( "[P.A.S.S.][BC] f128/i128 отказ: is_ymm=%d mem=%d\n",
                                d->is_ymm, opnd_is_memory_reference(s0));
                 return 0;
             }
@@ -2914,7 +2914,7 @@ int emu_generic_impl(emu_desc_t *d)
                 memcpy(elem, EX(&st, xmm_idx(opnd_get_reg(s0))), esz);
             } else {
                 if (g_cfg.verbose >= 3)
-                    dr_fprintf(STDERR, "[P.A.S.S.][BC] патология: src не mem и не vec-reg\n");
+                    PASS_PRINTF( "[P.A.S.S.][BC] патология: src не mem и не vec-reg\n");
                 return 0;   /* патологическая форма — trap-fallback */
             }
             int n = 16 / esz;                  /* элементов в 16Б половине */
@@ -3111,7 +3111,7 @@ int emu_generic_impl(emu_desc_t *d)
     case OP_vpextrb: case OP_vpextrw: case OP_vpextrd: {   /* vpextrq = vpextrd */
         const uint8_t *sv = EX(&st, xmm_idx(opnd_get_reg(d->srcs[0])));
         if (g_cfg.verbose >= 4)
-            dr_fprintf(STDERR, "[P.A.S.S.][PEXTR] opc=%d imm=%u src=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+            PASS_PRINTF( "[P.A.S.S.][PEXTR] opc=%d imm=%u src=%02x%02x%02x%02x%02x%02x%02x%02x\n",
                        d->opc, imm, sv[0], sv[1], sv[2], sv[3],
                        sv[4], sv[5], sv[6], sv[7]);
         uint64_t v = 0;
@@ -3535,7 +3535,7 @@ void emu_vzeroupper(void)
     uint8_t *raw = (uint8_t *)drmgr_get_tls_field(dc, g_tls_idx_raw);
     if (raw) memset(raw + RAW_YHI(0), 0, 16 * 16);
     if (g_cfg.verbose >= 3)
-        dr_fprintf(STDERR, "[P.A.S.S.] vzeroupper emu ok\n");
+        PASS_PRINTF( "[P.A.S.S.] vzeroupper emu ok\n");
 }
 
 void emu_vzeroall(void)

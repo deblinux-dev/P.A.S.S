@@ -59,17 +59,17 @@ static void fuzz_check_instr(void *dc, instr_t *n)
     byte encbuf[32];
     if (fz_safe_encode(dc, n, encbuf) != NULL)
         return;
-    dr_fprintf(STDERR, "[FUZZ] FAIL %s: стаб opc=%d", fz_cur_tag,
+    PASS_PRINTF( "[FUZZ] FAIL %s: стаб opc=%d", fz_cur_tag,
                instr_get_opcode(n));
     for (uint q = 0; q < instr_num_dsts(n); q++) {
-        dr_fprintf(STDERR, " dst");
+        PASS_PRINTF( " dst");
         opnd_disassemble(dc, instr_get_dst(n, q), STDERR);
     }
     for (uint q = 0; q < instr_num_srcs(n); q++) {
-        dr_fprintf(STDERR, " src");
+        PASS_PRINTF( " src");
         opnd_disassemble(dc, instr_get_src(n, q), STDERR);
     }
-    dr_fprintf(STDERR, "\n");
+    PASS_PRINTF( "\n");
     fz_failures++;
 }
 
@@ -113,13 +113,13 @@ static void fuzz_case(void *dc, int vex_op, const char *name,
 {
     fz_cur_tag = name;
     /* трассировка кейсов: последний напечатанный — виновник краша */
-    dr_fprintf(STDERR, "[FUZZ] case %s:", name);
+    PASS_PRINTF( "[FUZZ] case %s:", name);
     opnd_disassemble(dc, d0, STDERR);
     for (int q = 0; q < nsrc; q++) {
-        dr_fprintf(STDERR, " ");
+        PASS_PRINTF( " ");
         opnd_disassemble(dc, (q == 0) ? s0 : (q == 1) ? s1 : s2, STDERR);
     }
-    dr_fprintf(STDERR, "\n");
+    PASS_PRINTF( "\n");
     dr_flush_file(STDERR);
     instr_t *in = instr_create(dc);
     instr_set_opcode(in, vex_op);
@@ -180,7 +180,7 @@ void pass_fuzz_run(void)
 {
     void *dc = dr_get_current_drcontext();
     pass_ensure_tls(dc);
-    dr_fprintf(STDERR, "[FUZZ] старт перебора карт рерайтера\n");
+    PASS_PRINTF( "[FUZZ] старт перебора карт рерайтера\n");
     dr_flush_file(STDERR);
 
     int n = 0;
@@ -211,7 +211,7 @@ void pass_fuzz_run(void)
                   fz_reg(2, 4), fz_mem(4), imm);
     }
 
-    dr_fprintf(STDERR, "[FUZZ] итог: %d некодируемых конструкций\n",
+    PASS_PRINTF( "[FUZZ] итог: %d некодируемых конструкций\n",
                fz_failures);
     dr_flush_file(STDERR);
     dr_exit_process(fz_failures > 125 ? 125 : fz_failures);

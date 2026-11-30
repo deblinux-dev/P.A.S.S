@@ -125,7 +125,7 @@ static bool pass_restore_state_ex(void *drcontext, bool restore_memory,
     bool in_ours = false;
     if (g_cfg.verbose >= 3 && g_dbg_calls < 300) {
         g_dbg_calls++;
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.] xl8: raw=" PIFX " dstpc=" PIFX
                    " ilist=%d tag=" PIFX " rm=%d\n",
                    (info->raw_mcontext_valid && info->raw_mcontext)

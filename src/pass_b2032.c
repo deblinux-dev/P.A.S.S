@@ -164,7 +164,7 @@ void pass_scring_dump(void)
 {
     long nslots = g_scring_next;
     if (nslots > SCRING_SLOTS) nslots = SCRING_SLOTS;
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.][SCRING] ── последние syscall'ы по потокам"
                " (слот=нить, свежие внизу; 'pre' без 'ret' = сидит в"
                " syscall'е):\n");
@@ -175,14 +175,14 @@ void pass_scring_dump(void)
             continue;
         cnt = s->idx < SCRING_DEPTH ? s->idx : SCRING_DEPTH;
         start = s->idx - cnt;
-        dr_fprintf(STDERR, "[P.A.S.S.][SCRING] tid=%llu (%u записей):\n",
+        PASS_PRINTF( "[P.A.S.S.][SCRING] tid=%llu (%u записей):\n",
                    (unsigned long long)s->tid, cnt);
         for (i = 0; i < cnt; i++) {
             scrent_t *e = &s->e[(start + i) % SCRING_DEPTH];
 #ifdef WINDOWS
             const char *nm = pass_nt_name(e->sysnum);
             if (nm != NULL)
-                dr_fprintf(STDERR,
+                PASS_PRINTF(
                            "  [%llu] %-3s SC %d %s %p %p %p\n",
                            (unsigned long long)e->seq, sc_phase_str(e->phase),
                            e->sysnum, nm,
@@ -191,7 +191,7 @@ void pass_scring_dump(void)
                            (void *)(ptr_uint_t)e->a2);
             else
 #endif
-                dr_fprintf(STDERR,
+                PASS_PRINTF(
                            "  [%llu] %-3s SC %d %p %p %p\n",
                            (unsigned long long)e->seq, sc_phase_str(e->phase),
                            e->sysnum,
@@ -203,14 +203,14 @@ void pass_scring_dump(void)
         if (cnt > 0) {
             scrent_t *last = &s->e[(s->idx - 1) % SCRING_DEPTH];
             if (last->phase == 0)
-                dr_fprintf(STDERR,
+                PASS_PRINTF(
                            "  >>> tid=%llu: последний pre БЕЗ возврата —"
                            " вероятный БЛОКИРУЮЩИЙ syscall (см. выше)\n",
                            (unsigned long long)s->tid);
         }
     }
     if (nslots == 0)
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][SCRING] записей нет (кольцо не активно или"
                    " сисколлов не было)\n");
 }
@@ -280,7 +280,7 @@ void pass_excstat_note(unsigned code, app_pc site)
         if (c->n % 1000 == 0) {
             char sb[96];
             b32_pc(sb, sizeof(sb), (uint64_t)(uintptr_t)site);
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[P.A.S.S.][EXCSTAT] code 0x%08x (%s): уже %llu"
                        " исключений — сайт %s — похоже на ЦИКЛ\n",
                        code,
@@ -305,7 +305,7 @@ void pass_excstat_note(unsigned code, app_pc site)
 static void excstat_dump_one(unsigned code, uint64_t n)
 {
     const char *nm = exc_code_name(code);
-    dr_fprintf(STDERR, "  0x%08x %-22s %10llu\n", code,
+    PASS_PRINTF( "  0x%08x %-22s %10llu\n", code,
                nm != NULL ? nm : "", (unsigned long long)n);
 }
 
@@ -314,29 +314,29 @@ void pass_excstat_dump(void)
     int k, any = 0;
     if (g_no_excstats || g_exc_total == 0)
         return;
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.][EXCSTAT] ── исключения по кодам (всего %llu):\n",
                (unsigned long long)g_exc_total);
     for (k = 0; k < EXCSTAT_CODES; k++)
         if (g_exc_codes[k].code != 0) { excstat_dump_one(g_exc_codes[k].code, g_exc_codes[k].n); any = 1; }
     if (!any)
-        dr_fprintf(STDERR, "  (таблица пуста)\n");
-    dr_fprintf(STDERR,
+        PASS_PRINTF( "  (таблица пуста)\n");
+    PASS_PRINTF(
                "[P.A.S.S.][EXCSTAT] ── топ-сайты (code × app-PC × count):\n");
     any = 0;
     for (k = 0; k < EXCSTAT_SITES; k++) {
         char b[96];
         if (g_exc_sites[k].code == 0) continue;
         b32_pc(b, sizeof(b), (uint64_t)(uintptr_t)g_exc_sites[k].site);
-        dr_fprintf(STDERR, "  0x%08x %-18s %10llu\n",
+        PASS_PRINTF( "  0x%08x %-18s %10llu\n",
                    g_exc_sites[k].code, b,
                    (unsigned long long)g_exc_sites[k].n);
         any = 1;
     }
     if (!any)
-        dr_fprintf(STDERR, "  (таблица пуста)\n");
+        PASS_PRINTF( "  (таблица пуста)\n");
     if (g_exc_dropped > 0)
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "  (сайтов мимо таблицы: %llu)\n",
                    (unsigned long long)g_exc_dropped);
 }
@@ -356,11 +356,11 @@ static void hw_round(int round, uint64_t seq_at_trigger)
     uint n = 0, flags = 0;
     int ok = dr_suspend_all_other_threads(&dcs, &n, &flags);
     if (!ok && (dcs == NULL || n == 0)) {
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][HANGW] такт %d: suspend FAILED\n", round);
         return;
     }
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.][HANGW] ══ такт %d: syscall-активность СТОЯЛА"
                " (seq=%llu), потоков=%u — дамп состояния:\n",
                round, (unsigned long long)seq_at_trigger, n);
@@ -375,7 +375,7 @@ static void hw_round(int round, uint64_t seq_at_trigger)
         mc.size = sizeof(mc);
         mc.flags = DR_MC_INTEGER | DR_MC_CONTROL;
         if (!dr_get_mcontext(dcs[i], &mc)) {
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                        "[P.A.S.S.][HANGW] tid=%llu: mcontext FAILED\n",
                        (unsigned long long)tid);
             continue;
@@ -384,7 +384,7 @@ static void hw_round(int round, uint64_t seq_at_trigger)
         tag = (app_pc)(uintptr_t)wtag;
         b32_pc(b1, sizeof(b1), (uint64_t)(uintptr_t)mc.pc);
         b32_pc(b2, sizeof(b2), (uint64_t)(uintptr_t)tag);
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][HANGW] tid=%llu pc=%s w=%d tag=%s"
                    " rsp=%llx rax=%llx rcx=%llx rdx=%llx\n",
                    (unsigned long long)tid, b1, w, b2,
@@ -392,18 +392,18 @@ static void hw_round(int round, uint64_t seq_at_trigger)
                    (unsigned long long)mc.xax,
                    (unsigned long long)mc.xcx,
                    (unsigned long long)mc.xdx);
-        dr_fprintf(STDERR, "[P.A.S.S.][HANGW]   ст:");
+        PASS_PRINTF( "[P.A.S.S.][HANGW]   ст:");
         for (int q = 0; q < HW_STACK_Q; q++) {
             uint64_t v = 0;
             if (dr_safe_read((void *)(uintptr_t)(mc.xsp + (size_t)q * 8),
                              sizeof(v), &v, NULL)) {
                 b32_pc(b1, sizeof(b1), v);
-                dr_fprintf(STDERR, " %s", b1);
+                PASS_PRINTF( " %s", b1);
             } else {
-                dr_fprintf(STDERR, " ?");
+                PASS_PRINTF( " ?");
             }
         }
-        dr_fprintf(STDERR, "\n");
+        PASS_PRINTF( "\n");
     }
     dr_resume_all_other_threads(dcs, n);
     dr_global_free(dcs, (size_t)n * sizeof(void *));
@@ -423,7 +423,7 @@ static void hw_thread(void *arg)
     for (long d = 0; d < delay && !g_hw_stop; d += HW_POLL_MS)
         dr_sleep(HW_POLL_MS);
     if (g_hw_stop) return;
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.][HANGW] B-2032: наблюдатель запущен (порог"
                " тишины %ld мс, задержка старта %ld мс, тактов<=%d).\n"
                "[P.A.S.S.][HANGW] стоп активности = блок в syscall'е ЛИБО"
@@ -449,7 +449,7 @@ static void hw_thread(void *arg)
             quiet_ms = -(g_hw_stall_ms);   /* следующий дамп через 2×порог */
         }
     }
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.][HANGW] B-2032: наблюдатель завершён"
                " (лимит %d тактов либо выход процесса)\n", HW_ROUNDS);
 }
@@ -469,12 +469,12 @@ void pass_b2032_hangwatch_start(long stall_ms, long delay_ms)
                                   * dr_register_exit_event перехвачен
                                   * deprecated-макросом drmgr.h */
     if (dr_create_client_thread(hw_thread, NULL))
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][HANGW] B-2032: поток-наблюдатель запущен"
                    " (stall=%ldмс, delay=%ldмс; SCRING включён)\n",
                    stall_ms, delay_ms);
     else
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][HANGW] B-2032: dr_create_client_thread"
                    " FAILED — наблюдателя не будет\n");
 }

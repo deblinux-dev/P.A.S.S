@@ -34,6 +34,7 @@
  * ═══════════════════════════════════════════════════════════════════════ */
 
 #include "dr_api.h"
+#include "pass.h"
 #include <string.h>
 #include <stdint.h>
 
@@ -191,7 +192,7 @@ void pass_b2020_bitop(uint32_t opc, uint64_t pc, uint32_t w,
         if (!ok) {
             {
                 uint64_t b2_m = (w == 64) ? ~(uint64_t)0 : (((uint64_t)1 << w) - 1);
-            dr_fprintf(STDERR,
+            PASS_PRINTF(
                 "[P.A.S.S.][B2][!!] MISMATCH %s(op#%u) w=%u src=0x%012llx res=0x%llx ref=0x%llx "
                 "cf:emu=%u ref=%d zf:emu=%u ref=%d @0x%012llx\n",
                 b2_opname(opc), (unsigned)opc, (unsigned)w,
@@ -229,12 +230,12 @@ static void b2_code_dump(uint64_t pc)
     uint64_t start = (pc >= 8) ? (pc - 8) : pc;
     if (dr_safe_read((void*)(uintptr_t)start, sizeof(buf), buf, &done) &&
         done == sizeof(buf)) {
-        dr_fprintf(STDERR, "[P.A.S.S.][B2][CODE] @0x%012llx:", (unsigned long long)start);
+        PASS_PRINTF( "[P.A.S.S.][B2][CODE] @0x%012llx:", (unsigned long long)start);
         for (i = 0; i < (int)sizeof(buf); i++)
-            dr_fprintf(STDERR, " %02x", buf[i]);
-        dr_fprintf(STDERR, "\n");
+            PASS_PRINTF( " %02x", buf[i]);
+        PASS_PRINTF( "\n");
     } else {
-        dr_fprintf(STDERR, "[P.A.S.S.][B2][CODE] @0x%012llx: <недоступно, done=%u>\n",
+        PASS_PRINTF( "[P.A.S.S.][B2][CODE] @0x%012llx: <недоступно, done=%u>\n",
                    (unsigned long long)start, (unsigned)done);
     }
 }
@@ -243,16 +244,16 @@ static void b2_code_dump(uint64_t pc)
 static void b2_qline(uint64_t addr, uint32_t n)
 {
     uint32_t k;
-    dr_fprintf(STDERR, "  +0x%04x:", (unsigned)(addr & 0xFFFF));
+    PASS_PRINTF( "  +0x%04x:", (unsigned)(addr & 0xFFFF));
     for (k = 0; k < n; k++) {
         uint64_t v = 0;
         size_t done = 0;
         if (dr_safe_read((void*)(uintptr_t)(addr + k * 8), 8, &v, &done) && done == 8)
-            dr_fprintf(STDERR, " %016llx", (unsigned long long)v);
+            PASS_PRINTF( " %016llx", (unsigned long long)v);
         else
-            dr_fprintf(STDERR, " ????");
+            PASS_PRINTF( " ????");
     }
-    dr_fprintf(STDERR, "\n");
+    PASS_PRINTF( "\n");
 }
 
 /* SEG-FORENSIC: из печати «segget -> NULL» (первый отказ).
@@ -267,27 +268,27 @@ void pass_b2020_seg_dump(uint64_t heap_ptr, uint64_t seg_base, uint64_t commit_a
 
     if (commit_addr == 0 && b2_commit_base != 0) {
         commit_addr = b2_commit_base;
-        dr_fprintf(STDERR, "[P.A.S.S.][B2][SEG] коммит из SC 24: size=0x%llx\n",
+        PASS_PRINTF( "[P.A.S.S.][B2][SEG] коммит из SC 24: size=0x%llx\n",
                    (unsigned long long)b2_commit_size);
     }
 
-    dr_fprintf(STDERR, "[P.A.S.S.][B2][SEG] seg=0x%012llx heap=0x%012llx commit=0x%012llx\n",
+    PASS_PRINTF( "[P.A.S.S.][B2][SEG] seg=0x%012llx heap=0x%012llx commit=0x%012llx\n",
                (unsigned long long)seg_base, (unsigned long long)heap_ptr,
                (unsigned long long)commit_addr);
-    dr_fprintf(STDERR, "[P.A.S.S.][B2][SEG] сегмент 0x000..0x4C0 (qwords):\n");
+    PASS_PRINTF( "[P.A.S.S.][B2][SEG] сегмент 0x000..0x4C0 (qwords):\n");
     for (row = 0; row < 6; row++)
         b2_qline(seg_base + row * 0x80, 16);           /* +0x000..+0x300 */
     for (row = 0; row < 2; row++)
         b2_qline(seg_base + 0x400 + row * 0x40, 8);    /* +0x400..+0x480 */
     b2_qline(seg_base + 0x4c0, 8);                     /* +0x4C0 */
 
-    dr_fprintf(STDERR, "[P.A.S.S.][B2][SEG] heap +0x400..+0x580:\n");
+    PASS_PRINTF( "[P.A.S.S.][B2][SEG] heap +0x400..+0x580:\n");
     for (row = 0; row < 3; row++)
         b2_qline(heap_ptr + 0x400 + row * 0x80, 16);   /* +0x400..+0x500 */
     b2_qline(heap_ptr + 0x560, 4);                     /* +0x560 */
 
     if (commit_addr != 0) {
-        dr_fprintf(STDERR, "[P.A.S.S.][B2][SEG] заголовок коммита:\n");
+        PASS_PRINTF( "[P.A.S.S.][B2][SEG] заголовок коммита:\n");
         b2_qline(commit_addr, 8);
     }
     dr_flush_file(STDERR);
@@ -307,7 +308,7 @@ void pass_b2020_prb(const char* name, uint64_t rcx, uint64_t rdx,
         dr_safe_read((void*)(uintptr_t)(xsp + 0x30), 8, &a6, &done);
         dr_safe_read((void*)(uintptr_t)(xsp + 0x38), 8, &a7, &done);
     }
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.][B2][PRB] %-8s rcx=0x%012llx rdx=0x%012llx r8=0x%012llx r9=0x%012llx "
                "a5=0x%012llx a6=0x%012llx a7=0x%012llx ret=0x%012llx\n",
                name,
@@ -324,12 +325,12 @@ void pass_b2020_oom_dump(void)
     if (b2_dumped) return;
     b2_dumped = 1;
 
-    dr_fprintf(STDERR, "[P.A.S.S.][B2] === BITOP-КОЛЬЦО (всего %u, показ до %u) ===\n",
+    PASS_PRINTF( "[P.A.S.S.][B2] === BITOP-КОЛЬЦО (всего %u, показ до %u) ===\n",
                (unsigned)b2_ring_total, (unsigned)b2_ring_total);
     k = (b2_ring_total >= B2_RING_MAX) ? b2_ring_head : 0;
     for (i = 0; i < b2_ring_total; i++) {
         b2_rec_t* r = &b2_ring[(k + i) % B2_RING_MAX];
-        dr_fprintf(STDERR,
+        PASS_PRINTF(
                    "[P.A.S.S.][B2] %s(op#%u) w=%u pc=0x%012llx src=0x%012llx imm=0x%llx "
                    "res=0x%llx fl %08x->%08x m=%u\n",
                    b2_opname(r->opc), (unsigned)r->opc, (unsigned)r->w,
@@ -339,12 +340,12 @@ void pass_b2020_oom_dump(void)
                    (unsigned)r->fl0, (unsigned)r->fl1, (unsigned)r->match);
         b2_note_pc(r->pc);
     }
-    dr_fprintf(STDERR, "[P.A.S.S.][B2] === CODE по PCs кольца ===\n");
+    PASS_PRINTF( "[P.A.S.S.][B2] === CODE по PCs кольца ===\n");
     for (i = 0; i < b2_pc_n; i++)
         b2_code_dump(b2_pcs[i]);
-    dr_fprintf(STDERR, "[P.A.S.S.][B2] === CODE по адресам зондов ===\n");
+    PASS_PRINTF( "[P.A.S.S.][B2] === CODE по адресам зондов ===\n");
     for (i = 0; i < b2_probe_n; i++) {
-        dr_fprintf(STDERR, "[P.A.S.S.][B2] зонд %s:", b2_probe_names[i]);
+        PASS_PRINTF( "[P.A.S.S.][B2] зонд %s:", b2_probe_names[i]);
         b2_code_dump(b2_probe_addrs[i]);
     }
     dr_flush_file(STDERR);

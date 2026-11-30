@@ -308,7 +308,7 @@ static int try_pmovmskb(void *dc, instrlist_t *bb, instr_t *i)
 
     /* B-2014 diag: какие формы vpmovmskb исполняет приложение */
     if (g_cfg.verbose >= 2)
-        dr_fprintf(STDERR, "[PMK] si=%d ymm=%d dst=%s sz=%d\n",
+        PASS_PRINTF( "[PMK] si=%d ymm=%d dst=%s sz=%d\n",
                    si, is_ymm, get_register_name(opnd_get_reg(d0)),
                    (int)opnd_get_size(d0));
 

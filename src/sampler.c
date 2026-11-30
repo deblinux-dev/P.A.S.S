@@ -16,7 +16,7 @@ static void sampler_cb(void *drcontext, dr_mcontext_t *mc)
     void *wtag = NULL;
     dr_where_am_i_t w = dr_where_am_i(drcontext, mc->pc, &wtag);
     tag = (app_pc)wtag;
-    dr_fprintf(STDERR,
+    PASS_PRINTF(
                "[P.A.S.S.] sampler: pc=" PIFX " w=%d tag=" PIFX " rax=" PIFX
                " rbx=" PIFX " rcx=" PIFX " rdx=" PIFX " rsi=" PIFX " rdi=" PIFX
                " rbp=" PIFX " rsp=" PIFX " st=[",
@@ -28,26 +28,26 @@ static void sampler_cb(void *drcontext, dr_mcontext_t *mc)
         ptr_uint_t v = 0;
         if (dr_safe_read((void *)(mc->xsp + (ptr_uint_t)q * 8), sizeof(v),
                          &v, NULL))
-            dr_fprintf(STDERR, "%s" PIFX, q ? "," : "", v);
+            PASS_PRINTF( "%s" PIFX, q ? "," : "", v);
         else
-            dr_fprintf(STDERR, "%s?", q ? "," : "");
+            PASS_PRINTF( "%s?", q ? "," : "");
     }
     /* защита-прототипы dst/src: внутри ли они кэша DR? */
     app_pc base; size_t sz; uint prot; bool okw;
     okw = dr_query_memory((app_pc)mc->xax, &base, &sz, &prot);
-    dr_fprintf(STDERR, "] dstprot=%d base=" PIFX " sz=" PIFX,
+    PASS_PRINTF( "] dstprot=%d base=" PIFX " sz=" PIFX,
                okw ? (int)prot : -1,
                okw ? (ptr_uint_t)base : 0, okw ? (ptr_uint_t)sz : 0);
     okw = dr_query_memory((app_pc)mc->xsi, &base, &sz, &prot);
-    dr_fprintf(STDERR, " srcprot=%d base=" PIFX " sz=" PIFX,
+    PASS_PRINTF( " srcprot=%d base=" PIFX " sz=" PIFX,
                okw ? (int)prot : -1,
                okw ? (ptr_uint_t)base : 0, okw ? (ptr_uint_t)sz : 0);
     /* что копируем: первые 32 байта src */
     uint8_t blk[32];
     if (dr_safe_read((void *)mc->xsi, sizeof(blk), blk, NULL)) {
-        dr_fprintf(STDERR, " srcb=");
+        PASS_PRINTF( " srcb=");
         for (int q = 0; q < 16; q++)
-            dr_fprintf(STDERR, "%02x", blk[q]);
+            PASS_PRINTF( "%02x", blk[q]);
     }
     /* B-2013: rbx/rdi — дамп rwlock-полей (read_write_lock_t без DAA:
      * +0 lock_requests, +4 prev_owner, +8 num_readers, +0xc writer,
@@ -59,17 +59,17 @@ static void sampler_cb(void *drcontext, dr_mcontext_t *mc)
             if (obj == 0)
                 continue;
             ok2 = dr_query_memory((app_pc)obj, &base2, &sz2, &prot2);
-            dr_fprintf(STDERR, " %s=0x" PIFX " prot=%d base=" PIFX " sz=" PIFX,
+            PASS_PRINTF( " %s=0x" PIFX " prot=%d base=" PIFX " sz=" PIFX,
                        r ? "rbxobj" : "rdiobj", obj, ok2 ? (int)prot2 : -1,
                        ok2 ? (ptr_uint_t)base2 : 0, ok2 ? (ptr_uint_t)sz2 : 0);
             if (ok2 && dr_safe_read((void *)obj, 20, blk, NULL)) {
                 int *iv = (int *)blk;
-                dr_fprintf(STDERR, " f=[%d %d %d w=%d p=%d]", iv[0], iv[1],
+                PASS_PRINTF( " f=[%d %d %d w=%d p=%d]", iv[0], iv[1],
                            iv[2], iv[3], iv[4]);
             }
         }
     }
-    dr_fprintf(STDERR, "\n");
+    PASS_PRINTF( "\n");
 }
 
 void pass_sampler_start(long interval_ms)
@@ -77,9 +77,9 @@ void pass_sampler_start(long interval_ms)
     if (interval_ms < 20)
         interval_ms = 100;
     if (dr_set_itimer(ITIMER_PROF, (uint)interval_ms, sampler_cb))
-        dr_fprintf(STDERR, "[P.A.S.S.] sampler: itimer ON every %ldms\n",
+        PASS_PRINTF( "[P.A.S.S.] sampler: itimer ON every %ldms\n",
                    interval_ms);
     else
-        dr_fprintf(STDERR, "[P.A.S.S.] sampler: itimer FAILED\n");
+        PASS_PRINTF( "[P.A.S.S.] sampler: itimer FAILED\n");
 }
 #endif /* LINUX */
