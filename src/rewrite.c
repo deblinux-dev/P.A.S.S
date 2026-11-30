@@ -1059,6 +1059,11 @@ dr_emit_flags_t pass_bb_event(void *dc, void *tag, instrlist_t *bb,
     if (translating)
         return DR_EMIT_DEFAULT;      /* результат детерминирован */
 
+    /* B-2039 diag: PASS_NOBB=1 — пропуск BB-прохода (некорректно для
+     * эмуляции, только замер цены самого прохода клиента). */
+    if (g_bb_bypass)
+        return DR_EMIT_DEFAULT;
+
     PASS_ATOMIC_INC32(&g_stat_bbs);
 
     /* B-2009: блок с переписанными инструкциями → DR_EMIT_STORE_TRANSLATIONS.

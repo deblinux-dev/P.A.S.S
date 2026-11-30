@@ -250,6 +250,7 @@ extern int g_no_probe3;       /* B-2025: -noprobe3 (init-зонды B-2023)    *
 extern int g_do_fuzz;         /* -fuzz: перебор карт рерайтера           */
 extern int g_strace;          /* -strace: трассировка syscall'ов (diag)  */
 extern int g_debug;           /* B-2038: -debug (--debug): полный вывод  */
+extern int g_bb_bypass;       /* B-2039 diag: -nobbrew — пропуск BB-прохода */
 
 /* ── B-2038: продакшен-тишина ──
  * Весь диагностический вывод клиента идёт через PASS_PRINTF: при

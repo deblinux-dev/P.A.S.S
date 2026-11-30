@@ -42,6 +42,21 @@ configure_DynamoRIO_client(pass_client)
 use_DynamoRIO_extension(pass_client drmgr)
 use_DynamoRIO_extension(pass_client drwrap)
 
+# B-2039 diag: пустой клиент (drmgr+drwrap) — замер цены машинерии
+add_library(miniclient SHARED tests/data/miniclient.c)
+configure_DynamoRIO_client(miniclient)
+use_DynamoRIO_extension(miniclient drmgr)
+use_DynamoRIO_extension(miniclient drwrap)
+
+# B-2039 diag: только drmgr (без drwrap) — кто даёт оверхед
+add_library(miniclient_dm SHARED tests/data/miniclient_dm.c)
+configure_DynamoRIO_client(miniclient_dm)
+use_DynamoRIO_extension(miniclient_dm drmgr)
+
+# B-2039 diag: пустой клиент без расширений — пол DR
+add_library(miniclient_raw SHARED tests/data/miniclient_raw.c)
+configure_DynamoRIO_client(miniclient_raw)
+
 target_include_directories(pass_client PRIVATE src)
 
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")

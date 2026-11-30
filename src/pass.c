@@ -127,6 +127,10 @@ static void parse_options(int argc, const char *argv[])
         } else if (strcmp(a, "-debug") == 0 || strcmp(a, "--debug") == 0) {
             /* B-2038: полный диагностический вывод (иначе клиент молчит) */
             g_debug = 1;
+        } else if (strcmp(a, "-nobbrew") == 0) {
+            /* B-2039 diag: пропуск BB-прохода клиента (некорректно для
+             * эмуляции — только замер цены прохода).                   */
+            g_bb_bypass = 1;
         } else if (strncmp(a, "-mifix=", 7) == 0) {
             /* B-2022: патч опций mimalloc СРАЗУ — до любой прочей
              * инициализации. Один токен без пробелов (лаунчер
@@ -204,6 +208,7 @@ int g_spinwatch_ms = -1;  /* B-2024: -spinwatch <мс>; -1 = авто (вкл с
 int g_no_spinwatch = 0;   /* B-2024: -nospinwatch (бисекция) */
 int g_do_fuzz = 0;       /* -fuzz: перебор карт рерайтера */
 int g_strace = 0;        /* -strace: syscall-трейсер (diag B-2010) */
+int g_bb_bypass = 0;      /* B-2039 diag: PASS_NOBB=1 — пропустить BB-проход */
 int g_debug = 0;         /* B-2038: -debug (--debug): полный вывод; по
                           * умолчанию клиент молчит (PASS_PRINTF no-op)  */
 int g_special_only = -1; /* -specialonly N: спец-путь только для одного opc */
