@@ -332,8 +332,12 @@ static void pass_thread_init(void *dc)
      * claim-ячейку (валидный TEB: self+0x18==адрес) рядом с брошенным
      * SRWLock (+8, младший бит) и завершаем init ДО app-кода потока.
      * TEB — интринсик NtCurrentTeb (gs:[0x30]); вызовы OpenThread в
-     * thread-init меняли поведение воркера (hang -> exit1) — убраны. */
+     * thread-init меняли поведение воркера (hang -> exit1) — убраны.
+     * Только Windows: NtCurrentTeb не существует на Linux (B-2038: без
+     * guard'а ломалась сборка CI Linux).                                  */
+#ifdef WINDOWS
     pass_b2023_threadfix((unsigned long long)(uintptr_t)NtCurrentTeb());
+#endif
 }
 
 static void pass_thread_exit(void *dc)
