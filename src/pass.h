@@ -270,6 +270,13 @@ void emu_cpuid(void);                                   /* clean call */
 void rewrite_cpuid(void *dc, instrlist_t *bb, instr_t *where);
 void rewrite_xgetbv(void *dc, instrlist_t *bb, instr_t *where);
 
+/* ────────────────────────── pass_b2023.c ───────────────────── */
+/* B-2036: форс-завершение брошенного page-map init (Windows) и
+ * перехват ожидания на нём (strace.c sc_pre). Объявление здесь —
+ * gcc 14 считает implicit declaration ошибкой (сборка CI Linux/MinGW). */
+void pass_b2023_threadfix(unsigned long long teb);
+int  pass_b2023_waitfix(unsigned long long wait_addr);
+
 /* ────────────────────────── emu.c ────────────────────────── */
 typedef struct {
     int      opc;
