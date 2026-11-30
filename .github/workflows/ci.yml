@@ -63,10 +63,17 @@ jobs:
       - name: Build libpass_client.so
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-                -DDynamoRIO_DIR="$PWD/dynamorio/cmake"
+                -DDynamoRIO_DIR="$PWD/dynamorio/cmake" 2>&1 | tee cfg.log
           cmake --build build --parallel "$(nproc)" 2>&1 | tee build.log
-          # хвост ошибок — в step summary (публично читается без auth)
-          grep -iE "error|Error|undefined reference" build.log | tail -40 >> "$GITHUB_STEP_SUMMARY" || true
+          # хвост лога сборки — в step summary (публично читается без auth)
+          {
+            echo '── cfg.log tail ──'
+            tail -15 cfg.log
+            echo '── build.log errors ──'
+            grep -iE "error|undefined reference|failed" build.log | tail -40
+            echo '── build.log tail ──'
+            tail -30 build.log
+          } >> "$GITHUB_STEP_SUMMARY" || true
           exit ${PIPESTATUS[0]}
 
       - name: Guard — клиент без инструкций вне SSE2-базовой линии
