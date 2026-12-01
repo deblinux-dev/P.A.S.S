@@ -27,6 +27,10 @@
 #include <sys/ucontext.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <time.h>
+#include <dirent.h>
+#include <errno.h>
+#include <stdarg.h>
 
 #include "tnp_core.h"
 
@@ -61,7 +65,11 @@ static void *os_pool_alloc(tnp_os_t *os, size_t size, uintptr_t near_to)
     return NULL;
 }
 
-/* ── защита страниц: кеш исходных прав (JIT-страницы не ломаем) ── */
+/* ── защита страниц: кеш исходных прав ──
+ * МНОГОПЛАНИРОВОЧНАЯ защита [addr, addr+len) — как в Windows-shell
+ * (фикс B-2042): 2-байтовый ud2 у границы страницы писал во вторую
+ * страницу без mprotect → SIGSEGV на bun (сайт на последнем байте
+ * X-сегмента). При отказе — откат уже поднятых страниц.          */
 #define PGSHIFT 12
 #define PGSIZE  (1u << PGSHIFT)
 typedef struct { uintptr_t page; int prot; int rw; int ref; } pgent;
@@ -123,22 +131,46 @@ static int pg_prot_of(uintptr_t page)
 static int os_code_writable(tnp_os_t *os, void *addr, size_t len, int on)
 {
     (void)os;
-    uintptr_t page = (uintptr_t)addr & ~((uintptr_t)PGSIZE - 1);
-    pgent *e = pg_find(page);
+    if (len == 0) len = 1;
+    uintptr_t start = (uintptr_t)addr & ~((uintptr_t)PGSIZE - 1);
+    uintptr_t stop  = ((uintptr_t)addr + len - 1) & ~((uintptr_t)PGSIZE - 1);
     if (on) {
-        if (e->page == page && e->rw) { e->ref++; return 1; }
-        int orig = pg_prot_of(page);
-        if (mprotect((void *)page, PGSIZE, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
-            return 0;
-        if (!(e->page == page && e->rw)) { e->page = page; e->prot = orig; e->rw = 1; e->ref = 1; }
-        else e->ref++;
+        /* подъём: страницы по порядку; при отказе откат сделанных */
+        uintptr_t done[4]; int ndone = 0;
+        for (uintptr_t page = start; ; page += PGSIZE) {
+            pgent *e = pg_find(page);
+            if (!(e->page == page && e->rw)) {
+                int orig = pg_prot_of(page);
+                if (mprotect((void *)page, PGSIZE,
+                             PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+                    /* откат: вернуть исходные права поднятым страницам */
+                    for (int k = 0; k < ndone; k++) {
+                        pgent *d = pg_find(done[k]);
+                        if (d->page == done[k] && d->rw && --d->ref <= 0) {
+                            mprotect((void *)done[k], PGSIZE, d->prot);
+                            d->rw = 0; d->ref = 0;
+                        }
+                    }
+                    return 0;
+                }
+                if (!(e->page == page && e->rw)) {
+                    e->page = page; e->prot = orig; e->rw = 1; e->ref = 1;
+                } else e->ref++;
+                if (ndone < 4) done[ndone++] = page;
+            } else e->ref++;
+            if (page >= stop) break;
+        }
         return 1;
     } else {
-        if (e->page == page && e->rw) {
-            if (--e->ref <= 0) {
-                mprotect((void *)page, PGSIZE, e->prot);
-                e->rw = 0; e->ref = 0;
+        for (uintptr_t page = start; ; page += PGSIZE) {
+            pgent *e = pg_find(page);
+            if (e->page == page && e->rw) {
+                if (--e->ref <= 0) {
+                    mprotect((void *)page, PGSIZE, e->prot);
+                    e->rw = 0; e->ref = 0;
+                }
             }
+            if (page >= stop) break;
         }
         return 1;
     }
@@ -152,6 +184,14 @@ static void os_flush(tnp_os_t *os, void *addr, size_t len)
 
 static void os_lock(tnp_os_t *os)   { (void)os; pthread_mutex_lock(&g_lock); }
 static void os_unlock(tnp_os_t *os) { (void)os; pthread_mutex_unlock(&g_lock); }
+
+static uint64_t os_now_ms(tnp_os_t *os)
+{
+    (void)os;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
 
 /* ── регистровый файл ↔ ucontext ── */
 /* gregs: R8=0 R9 R10 R11 R12 R13 R14 R15 RDI=8 RSI RBP RBX RDX RAX RCX RSP RIP EFL */
@@ -189,7 +229,56 @@ static void regs_to_uc(tnp_regs *r, ucontext_t *u, int with_xmm)
 }
 
 /* ── цепочка прикладных обработчиков ── */
-static struct sigaction g_app_ill, g_app_trap;
+/* forward: таблица модулей и lookup (определены в секции HANGWATCH) */
+static int lw_nmods;
+static const char *lw_mod_of(uintptr_t addr, uintptr_t *base);
+static void chain_app(struct sigaction *sa, int sig, siginfo_t *si, void *uc);
+
+static struct sigaction g_app_ill, g_app_trap, g_app_segv;
+static int g_have_app_ill, g_have_app_trap, g_have_app_segv;
+static volatile unsigned g_segv_seen = 0;
+static int g_memfd = -1;
+
+/* диагностический SIGSEGV: лог RIP+стек, затем цепочка к прикладному
+ * обработчику (bun печатает свой crash-report)                     */
+static void tnp_handler_segv(int sig, siginfo_t *si, void *uc_)
+{
+    ucontext_t *u = (ucontext_t *)uc_;
+    unsigned n = __sync_fetch_and_add(&g_segv_seen, 1);
+    if (g_log && n < 8) {
+        uintptr_t rip = (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
+        fprintf(g_log, "SEGV: rip=%p si_addr=%p rax=%p rbx=%p rcx=%p rdx=%p "
+                       "rsi=%p rdi=%p rbp=%p rsp=%p\n",
+                (void *)rip, si ? si->si_addr : NULL,
+                (void *)u->uc_mcontext.gregs[REG_RAX],
+                (void *)u->uc_mcontext.gregs[REG_RBX],
+                (void *)u->uc_mcontext.gregs[REG_RCX],
+                (void *)u->uc_mcontext.gregs[REG_RDX],
+                (void *)u->uc_mcontext.gregs[REG_RSI],
+                (void *)u->uc_mcontext.gregs[REG_RDI],
+                (void *)u->uc_mcontext.gregs[REG_RBP],
+                (void *)u->uc_mcontext.gregs[REG_RSP]);
+        if (lw_nmods > 0 && g_memfd >= 0) {
+            fprintf(g_log, "SEGV-stack:");
+            for (int q = 0; q < 8; q++) {
+                uint64_t v;
+                uintptr_t sp = (uintptr_t)u->uc_mcontext.gregs[REG_RSP];
+                if (pread(g_memfd, &v, 8, (off_t)(sp + (uintptr_t)q * 8)) != 8) break;
+                uintptr_t base;
+                const char *m = lw_mod_of((uintptr_t)v, &base);
+                if (m) {
+                    const char *sl = strrchr(m, '/');
+                    fprintf(g_log, " %s+0x%lx", sl ? sl + 1 : m,
+                            (unsigned long)(v - base));
+                }
+            }
+            fprintf(g_log, "\n");
+            fflush(g_log);
+        }
+    }
+    if (g_have_app_segv) chain_app(&g_app_segv, sig, si, uc_);
+    else { signal(sig, SIG_DFL); raise(sig); }
+}
 static int g_have_app_ill, g_have_app_trap;
 
 static void chain_app(struct sigaction *sa, int sig, siginfo_t *si, void *uc)
@@ -205,6 +294,26 @@ static void chain_app(struct sigaction *sa, int sig, siginfo_t *si, void *uc)
 }
 
 /* ── наши обработчики ── */
+static int (*real_sigaction)(int, const struct sigaction *, struct sigaction *);
+static void tnp_handler_ill(int sig, siginfo_t *si, void *uc_);
+static void tnp_handler_trap(int sig, siginfo_t *si, void *uc_);
+static void tnp_reassert_handlers(void)
+{
+    if (real_sigaction == NULL) return;
+    struct sigaction ours, cur;
+    memset(&ours, 0, sizeof(ours));
+    ours.sa_flags = SA_SIGINFO;
+    sigemptyset(&ours.sa_mask);
+    ours.sa_sigaction = tnp_handler_ill;
+    if (real_sigaction(SIGILL, NULL, &cur) == 0 &&
+        cur.sa_sigaction != tnp_handler_ill)
+        real_sigaction(SIGILL, &ours, NULL);
+    ours.sa_sigaction = tnp_handler_trap;
+    if (real_sigaction(SIGTRAP, NULL, &cur) == 0 &&
+        cur.sa_sigaction != tnp_handler_trap)
+        real_sigaction(SIGTRAP, &ours, NULL);
+}
+
 static void tnp_handler_ill(int sig, siginfo_t *si, void *uc_)
 {
     ucontext_t *u = (ucontext_t *)uc_;
@@ -220,9 +329,15 @@ static void tnp_handler_ill(int sig, siginfo_t *si, void *uc_)
     uc_to_regs(&r, u, xmm);
     ok = tnp_trap(rip, &r, &next);
     pthread_mutex_unlock(&g_lock);
+    if (g_log)
+        fprintf(g_log, "TRAP: %s rip=%p ok=%d next=%p форма=%d\r\n",
+                ok ? "обработан" : "НЕ наш",
+                (void *)rip, ok, (void *)next,
+                known ? known->form : -1);
     if (ok) {
         regs_to_uc(&r, u, xmm);
         u->uc_mcontext.gregs[REG_RIP] = (greg_t)next;
+        tnp_reassert_handlers();
         return;
     }
     if (g_have_app_ill) chain_app(&g_app_ill, sig, si, uc_);
@@ -250,9 +365,15 @@ static void tnp_handler_trap(int sig, siginfo_t *si, void *uc_)
     uc_to_regs(&r, u, xmm);
     ok = tnp_trap(pc, &r, &next);
     pthread_mutex_unlock(&g_lock);
+    if (g_log)
+        fprintf(g_log, "TRAP-BP: %s pc=%p ok=%d next=%p форма=%d\r\n",
+                ok ? "обработан" : "НЕ наш",
+                (void *)pc, ok, (void *)next,
+                known ? known->form : -1);
     if (ok) {
         regs_to_uc(&r, u, xmm);
         u->uc_mcontext.gregs[REG_RIP] = (greg_t)next;
+        tnp_reassert_handlers();
         return;
     }
     if (g_have_app_trap) chain_app(&g_app_trap, sig, si, uc_);
@@ -260,14 +381,30 @@ static void tnp_handler_trap(int sig, siginfo_t *si, void *uc_)
 }
 
 /* ── перехват sigaction: приложение не должно снять наш обработчик ── */
-static int (*real_sigaction)(int, const struct sigaction *, struct sigaction *);
-
 int sigaction(int sig, const struct sigaction *act, struct sigaction *oact)
 {
     if (real_sigaction == NULL)
         real_sigaction = dlsym(RTLD_NEXT, "sigaction");
     if (real_sigaction == NULL)
         return -1;
+    if (sig == SIGSEGV && g_log != NULL &&
+        getenv("PASS_TNP_NOSEGVLOG") == NULL) {
+        if (oact != NULL) {
+            if (g_have_app_segv) *oact = g_app_segv;
+            else { memset(oact, 0, sizeof(*oact)); oact->sa_handler = SIG_DFL; }
+        }
+        if (act != NULL) {
+            g_app_segv = *act;
+            g_have_app_segv = 1;
+            struct sigaction ours;
+            memset(&ours, 0, sizeof(ours));
+            ours.sa_sigaction = tnp_handler_segv;
+            ours.sa_flags = SA_SIGINFO;
+            sigemptyset(&ours.sa_mask);
+            return real_sigaction(sig, &ours, NULL);
+        }
+        return 0;
+    }
     if (sig == SIGILL || sig == SIGTRAP) {
         struct sigaction *slot = (sig == SIGILL) ? &g_app_ill : &g_app_trap;
         int *have = (sig == SIGILL) ? &g_have_app_ill : &g_have_app_trap;
@@ -276,19 +413,122 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *oact)
             else { memset(oact, 0, sizeof(*oact)); oact->sa_handler = SIG_DFL; }
         }
         if (act != NULL) {
+            /* сохраняем прикладной обработчик, но НЕ устанавливаем его:
+             * наш остаётся. Иначе быстрый путь невозможен — приложение
+             * (Zig) перебивает SIGILL/SIGTRAP после старта, и ud2-патчи
+             * уходят в его crash-reporter. Цепочка: наш обработчик
+             * вызывает g_app_* для чужих #UD. Возврат 0 = «успех».   */
             *slot = *act;
             *have = 1;
-            /* наш обработчик остаётся установленным */
-            struct sigaction ours;
-            memset(&ours, 0, sizeof(ours));
-            ours.sa_sigaction = (sig == SIGILL) ? tnp_handler_ill : tnp_handler_trap;
-            ours.sa_flags = SA_SIGINFO;
-            sigemptyset(&ours.sa_mask);
-            return real_sigaction(sig, &ours, NULL);
+            return 0;
         }
         return 0;
     }
     return real_sigaction(sig, act, oact);
+}
+
+/* ── fallback-границы (PASS_TNP_VERIFY_FILE: addr по одному в строке,
+ * из objdump -d): бинарник без unwind-информации → верифицируем по
+ * внешнему списку границ инструкций. Ригу это заменяет Windows-.pdata. */
+static uint32_t *g_vaddrs;
+static size_t g_vcount;
+
+static void load_verify_file(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    size_t cap = 1 << 22;
+    g_vaddrs = (uint32_t *)malloc(cap * sizeof(uint32_t));
+    if (!g_vaddrs) { fclose(f); return; }
+    size_t n = 0;
+    char line[64];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long v = strtoul(line, NULL, 16);
+        if (v) {
+            if (n >= cap) { cap *= 2; g_vaddrs = realloc(g_vaddrs, cap * sizeof(uint32_t)); }
+            g_vaddrs[n++] = (uint32_t)v;
+        }
+    }
+    fclose(f);
+    /* сортировка (объект уже почти отсортирован) */
+    for (size_t i = 1; i < n; i++) {
+        uint32_t v = g_vaddrs[i];
+        size_t j = i;
+        while (j > 0 && g_vaddrs[j-1] > v) { g_vaddrs[j] = g_vaddrs[j-1]; j--; }
+        g_vaddrs[j] = v;
+    }
+    g_vcount = n;
+}
+
+static int verify_in_file(uintptr_t addr)
+{
+    size_t lo = 0, hi = g_vcount;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (g_vaddrs[mid] < addr) lo = mid + 1; else hi = mid;
+    }
+    return lo < g_vcount && g_vaddrs[lo] == (uint32_t)addr;
+}
+
+/* ── verify_start: граница инструкции через .eh_frame ──
+ * Аналог Windows-.pdata walk (pass_tnp.c): сайт признаётся только
+ * если линейный walk length-декодера от НАЧАЛА функции точно попал
+ * в адрес. .eh_frame_hdr — бинарная таблица FDE (PT_GNU_EH_FRAME):
+ * [ver, enc x3, eh_frame_ptr, fde_count, N x {init_loc, fde}]
+ * init_loc/fde — sdata4 datarel (стандарт для gcc/clang/LLVM).     */
+static struct { uintptr_t base, size; } g_eh = { 0, 0 };
+
+static int tnp_verify_start(tnp_os_t *os, uintptr_t addr)
+{
+    (void)os;
+    if (g_eh.base == 0 || g_eh.size < 16) {
+        /* unwind-информации нет: верифицируем по внешнему списку границ */
+        if (g_vcount > 0) return verify_in_file(addr);
+        return 1;                                     /* не проверить — доверяем */
+    }
+    uint8_t *h = (uint8_t *)g_eh.base;
+    /* стандартные кодировки: eh_frame_ptr sdata4 pcrel (0x1B),
+     * fde_count udata4 (0x03), таблица sdata4 datarel (0x3B);
+     * иные — вне покрытия, доверяем сайту (FP дальше отбракует walk) */
+    if (h[0] != 1 || h[1] != 0x1B || h[2] != 0x03 || h[3] != 0x3B) return 1;
+    uint32_t count = *(volatile uint32_t *)(h + 8);
+    if (count == 0 || count > (g_eh.size - 12) / 8) return 1;
+
+    /* последняя запись с init_loc <= addr (init_loc datarel от hdr) */
+    typedef struct { int32_t loc, fde; } te_t;
+    te_t *tab = (te_t *)(h + 12);
+    uint32_t lo = 0, hi = count;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if ((uintptr_t)(g_eh.base + tab[mid].loc) <= addr) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) return 1;                            /* до первой функции */
+    uintptr_t fstart = g_eh.base + tab[lo - 1].loc;
+    uintptr_t fend   = (lo < count) ? (uintptr_t)(g_eh.base + tab[lo].loc)
+                                    : fstart + 0x100000;
+    if (addr >= fend) return 1;                       /* дыра между FDE — доверяем */
+
+    /* pc_begin из FDE: обычно pcrel sdata4 после (length, CIE_ptr) */
+    uint8_t *fde = (uint8_t *)(g_eh.base + tab[lo - 1].fde);
+    uint32_t flen = *(volatile uint32_t *)fde;
+    if (flen == 0 || flen == 0xFFFFFFFFu) return 1;
+    int32_t pcrel = *(volatile int32_t *)(fde + 8);
+    uintptr_t real_start = (uintptr_t)(fde + 8) + (int64_t)pcrel;
+    if (real_start > fstart && real_start < fend) fstart = real_start;
+
+    if (addr < fstart) return 1;                      /* не в коде функции */
+
+    /* walk от начала функции: точно совпал — сайт; промахнулись — FP */
+    uint8_t *p = (uint8_t *)fstart;
+    while ((uintptr_t)p < addr) {
+        int n = tnp_insn_len(p, (uint8_t *)fend);
+        if (n <= 0) return 0;                         /* пробел декодера — ОТКАЗ сайту */
+        p += n;
+        if ((uintptr_t)p > addr) return 0;            /* байты внутри чужой инструкции */
+        if ((uintptr_t)p - fstart > 0x100000) return 1;   /* runaway — доверяем */
+    }
+    return 1;                                         /* точно совпали */
 }
 
 /* ── скан исполняемых сегментов ── */
@@ -301,6 +541,10 @@ static int phdr_cb(struct dl_phdr_info *info, size_t sz, void *data)
     if (!is_main && !ctx->libs) return 0;
     for (int i = 0; i < info->dlpi_phnum; i++) {
         const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (is_main && ph->p_type == PT_GNU_EH_FRAME) {
+            g_eh.base = (uintptr_t)(info->dlpi_addr + ph->p_vaddr);
+            g_eh.size = (uintptr_t)ph->p_memsz;
+        }
         if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
         uint8_t *b = (uint8_t *)(info->dlpi_addr + ph->p_vaddr);
         int n = tnp_scan_range(b, b + ph->p_memsz);
@@ -310,6 +554,188 @@ static int phdr_cb(struct dl_phdr_info *info, size_t sz, void *data)
                     (void *)b, (unsigned long long)ph->p_memsz, n);
     }
     return 0;
+}
+
+
+/* ──────────── HANGWATCH (риг): сторож + дамп стеков потоков ────────────
+ * Тот же протокол, что в Windows-shell: тишина ловушек дольше
+ * PASS_TNP_HANGSEC секунд → по каждому потоку из /proc/self/task:
+ * pc/sp из /proc/<tid>/syscall, скан стека на адреса модулей → лог.
+ * Один дамп на эпизод тишины; PASS_TNP_NOHANGWATCH=1 — выключить.   */
+typedef struct { uintptr_t lo, hi; char name[64]; } lwmod_t;
+static lwmod_t lw_mods[256];
+static int lw_nmods;
+
+static void lw_build_module_table(void)
+{
+    lw_nmods = 0;
+    int fd = open("/proc/self/maps", O_RDONLY);
+    if (fd < 0) return;
+    char buf[1 << 16];
+    size_t have = 0;
+    char line[512];
+    while (have + 1 < sizeof(buf)) {
+        ssize_t r = read(fd, buf + have, sizeof(buf) - have - 1);
+        if (r <= 0) break;
+        have += (size_t)r;
+        buf[have] = 0;
+        char *cur = buf, *nl;
+        while ((nl = strchr(cur, '\n')) != NULL) {
+            size_t ll = (size_t)(nl - cur);
+            if (ll < sizeof(line)) {
+                memcpy(line, cur, ll); line[ll] = 0;
+                uintptr_t lo, hi;
+                char perms[8], path[256];
+                path[0] = 0;
+                /* addr-addr perms off dev inode path */
+                if (sscanf(line, "%lx-%lx %4s %*s %*s %*s %255s",
+                           &lo, &hi, perms, path) >= 2 && path[0] == '/') {
+                    /* только r-x/r-- куски образов — достаточно pc */
+                    int k = lw_nmods;
+                    int merged = 0;
+                    for (int i = 0; i < k; i++) {
+                        if (strcmp(lw_mods[i].name, path) == 0) {
+                            if (lo < lw_mods[i].lo) lw_mods[i].lo = lo;
+                            if (hi > lw_mods[i].hi) lw_mods[i].hi = hi;
+                            merged = 1;
+                            break;
+                        }
+                    }
+                    if (!merged && lw_nmods < (int)(sizeof(lw_mods) / sizeof(lw_mods[0]))) {
+                        lw_mods[lw_nmods].lo = lo;
+                        lw_mods[lw_nmods].hi = hi;
+                        snprintf(lw_mods[lw_nmods].name,
+                                 sizeof(lw_mods[0].name), "%s", path);
+                        lw_nmods++;
+                    }
+                }
+            }
+            cur = nl + 1;
+        }
+        have = 0;
+        size_t left = strlen(cur);
+        if (left < sizeof(buf) - 1) { memmove(buf, cur, left + 1); have = left; }
+    }
+    close(fd);
+}
+
+static const char *lw_mod_of(uintptr_t addr, uintptr_t *base)
+{
+    *base = 0;
+    for (int i = 0; i < lw_nmods; i++)
+        if (addr >= lw_mods[i].lo && addr < lw_mods[i].hi) {
+            *base = lw_mods[i].lo;
+            return lw_mods[i].name;
+        }
+    return NULL;
+}
+
+static void lw_log(const char *fmt, ...)
+{
+    if (g_log == NULL) return;
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(g_log, "[HANGW] ");
+    vfprintf(g_log, fmt, ap);
+    va_end(ap);
+    fflush(g_log);
+}
+
+/* скан стека потока: читаем /proc/self/mem [sp, sp+64K) */
+static void lw_dump_thread(long tid, uint64_t sp)
+{
+    lw_log("tid=%ld sp=%p\n", tid, (void *)(uintptr_t)sp);
+    if (!sp) return;
+    int fd = open("/proc/self/mem", O_RDONLY);
+    if (fd < 0) return;
+    char line[1024];
+    int n = snprintf(line, sizeof(line) - 1, "tid=%ld stack:", tid);
+    int shown = 0;
+    for (uintptr_t q = (uintptr_t)sp & ~(uintptr_t)7;
+         q + 8 <= (uintptr_t)sp + 0x10000 && n < (int)sizeof(line) - 96;
+         q += 8) {
+        uint64_t v;
+        if (pread(fd, &v, 8, (off_t)q) != 8) break;
+        uintptr_t base;
+        const char *m = lw_mod_of((uintptr_t)v, &base);
+        if (m != NULL) {
+            const char *slash = strrchr(m, '/');
+            int k = snprintf(line + n, sizeof(line) - n - 1,
+                             " %s+0x%lx", slash ? slash + 1 : m,
+                             (unsigned long)(v - base));
+            if (k <= 0) break;
+            n += k;
+            if (++shown >= 24) break;
+        }
+    }
+    close(fd);
+    if (shown > 0) {
+        line[n] = 0;
+        lw_log("%s\n", line);
+    }
+}
+
+static void *lw_hangwatch(void *arg)
+{
+    (void)arg;
+    long hangsec = 15;
+    const char *e = getenv("PASS_TNP_HANGSEC");
+    if (e != NULL) hangsec = atol(e);
+    if (hangsec <= 0) return NULL;
+    int dumped = 0;
+    uint64_t prev_tick = tnp_last_trap_tick();
+    for (;;) {
+        struct timespec ts = { 0, 200 * 1000 * 1000 };  /* 200 мс */
+        nanosleep(&ts, NULL);
+        /* приложение могло перебить наши обработчики (Zig зовёт
+         * rt_sigaction напрямую, мимо перехвата sigaction) — вернуть:
+         * на Windows это не нужно — VEH первый в цепи всегда.        */
+        tnp_reassert_handlers();
+        uint64_t last = tnp_last_trap_tick();
+        uint64_t now = os_now_ms(NULL);
+        if (last != prev_tick) { prev_tick = last; dumped = 0; continue; }
+        if (dumped) continue;
+        if (now <= last || now - last < (uint64_t)hangsec * 1000ull) continue;
+        dumped = 1;
+        lw_build_module_table();
+        lw_log("== такт: ловушек нет %lu мс — дамп потоков\n",
+               (unsigned long)(now - last));
+        DIR *d = opendir("/proc/self/task");
+        if (d == NULL) continue;
+        struct dirent *de;
+        long me = (long)gettid();
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            long tid = atol(de->d_name);
+            if (tid == me) continue;
+            char p[128];
+            snprintf(p, sizeof(p), "/proc/self/task/%ld/syscall", tid);
+            int fd = open(p, O_RDONLY);
+            if (fd < 0) continue;
+            char sb[256];
+            ssize_t r = read(fd, sb, sizeof(sb) - 1);
+            close(fd);
+            if (r <= 0) continue;
+            sb[r] = 0;
+            if (strncmp(sb, "running", 7) == 0) {
+                lw_log("tid=%ld running (не в сисколле)\n", tid);
+                continue;
+            }
+            /* "nr arg0..arg5 sp pc" — поля 8 и 9, значения 0x-префиксные */
+            char *save = sb, *tok;
+            int idx = 0;
+            uint64_t sp = 0, pc = 0;
+            while ((tok = strtok_r(save, " \t\n", &save)) != NULL && idx < 9) {
+                if (idx == 7) sp = strtoull(tok, NULL, 0);
+                if (idx == 8) pc = strtoull(tok, NULL, 0);
+                idx++;
+            }
+            if (sp) lw_dump_thread(tid, sp);
+            else lw_log("tid=%ld pc=%p syscall=%s", tid, (void *)pc, sb);
+        }
+        closedir(d);
+    }
+    return NULL;
 }
 
 /* ── конструктор ── */
@@ -341,15 +767,20 @@ static void tnp_linux_init(void)
 
     if ((e = getenv("PASS_TNP_LOG")) != NULL) {
         g_log = fopen(e, "a");
+        g_memfd = open("/proc/self/mem", O_RDONLY);
     }
+    if ((e = getenv("PASS_TNP_VERIFY_FILE")) != NULL && e[0])
+        load_verify_file(e);
 
     tnp_os_t os;
     memset(&os, 0, sizeof(os));
     os.pool_alloc = os_pool_alloc;
     os.code_writable = os_code_writable;
     os.flush_icache = os_flush;
+    os.verify_start = tnp_verify_start;
     os.lock = os_lock;
     os.unlock = os_unlock;
+    os.now_ms = os_now_ms;
     os.log = g_log ? os_log : NULL;
     tnp_core_init(&os, &cfg);
 
@@ -380,5 +811,11 @@ static void tnp_linux_init(void)
     const tnp_stat_t *st = tnp_stats();
     if (g_log)
         fprintf(g_log, "TNP rig: готов, сайтов=%u\n", st->n_sites);
+    lw_build_module_table();             /* для SEGV-диагностики */
+    if (g_log && getenv("PASS_TNP_NOHANGWATCH") == NULL) {
+        pthread_t hw;
+        if (pthread_create(&hw, NULL, lw_hangwatch, NULL) == 0)
+            pthread_detach(hw);
+    }
     atexit(print_stats);
 }

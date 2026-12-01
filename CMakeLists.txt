@@ -73,7 +73,7 @@ endif()
 if(UNIX AND NOT APPLE)
 add_library(tnp_linux SHARED tools/tnp_linux.c src/tnp_core.c src/tnp_stub.c)
 target_include_directories(tnp_linux PRIVATE src)
-target_link_libraries(tnp_linux PRIVATE pthread dl)
+target_link_libraries(tnp_linux PRIVATE pthread dl m)
 target_compile_options(tnp_linux PRIVATE -O2 -g -Wall -Wextra
     -Wno-unused-parameter)
 # Базовый уровень ISA ядра — как у pass_client: ядро обязано

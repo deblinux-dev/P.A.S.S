@@ -19,6 +19,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <math.h>
 
 #if defined(_MSC_VER)
   #define TNP_NOINLINE __declspec(noinline)
@@ -33,9 +34,13 @@ static tnp_os_t   tnp_os;
 static tnp_cfg_t  tnp_cfg;
 static int        tnp_inited = 0;
 static tnp_stat_t tnp_stat;
+/* тик последней ловушки (мс, источник — os->now_ms): основа
+ * HANGWATCH-сторожа (сравнение с текущим временем).           */
+static volatile uint64_t tnp_trap_tick;
 
 void tnp_reset_stats(void) { memset(&tnp_stat, 0, sizeof(tnp_stat)); }
 const tnp_stat_t *tnp_stats(void) { return &tnp_stat; }
+uint64_t tnp_last_trap_tick(void) { return tnp_trap_tick; }
 
 static void tnp_logf(const char *fmt, ...)
 {
@@ -57,6 +62,7 @@ void tnp_core_init(const tnp_os_t *os, const tnp_cfg_t *cfg)
     if (tnp_cfg.patch_thresh <= 0) tnp_cfg.patch_thresh = 1;
     tnp_stub_bind_os(os);                 /* стабам нужен адаптер    */
     tnp_crc32c_init();
+    tnp_trap_tick = (tnp_os.now_ms != NULL) ? tnp_os.now_ms(&tnp_os) : 0;
     tnp_inited = 1;
     tnp_logf("TNP core init: eager_all=%d thresh=%d native=%d\n",
              tnp_cfg.eager_all, tnp_cfg.patch_thresh, tnp_cfg.stub_native);
@@ -80,7 +86,23 @@ void tnp_crc32c_init(void)
 }
 const uint32_t *tnp_crc32c_table(void) { return tnp_crc32c_tbl; }
 
-/* ──────────── CPUID-спуф (модель DR-режима P.A.S.S) ──────────── */
+/* ──────────── CPUID-спуф (модель DR-режима P.A.S.S) ────────────
+ * Витрина СОГЛАСОВАНА с emu_cpuid (src/cpuid_hook.c), доказанно
+ * рабочей для bun 1.4.5 под DR на целевой машине (15.4 с, exit 0):
+ *   leaf 1        честные биты Penryn-уровня (0xE3FD) + эмулируемые
+ *                 (SSE4.1/4.2/POPCNT/AES/PCLMUL/MOVBE); FMA/F16C/
+ *                 AVX/XSAVE/OSXSAVE и всё современное — гасится;
+ *                 на Penryn это ровно 0x02D8E3FF (наблюдение B-2042)
+ *   leaf 7.0      Penryn лист 7 не имеет: EBX/ECX/EDX = 0 (раньше
+ *                 сырой EBX хоста мог рекламировать AVX-512 и пр.)
+ *   leaf 0x80000001  LZCNT on; AVX512-биты EDX (AMD) гасятся
+ *   leaf 0xD      XSAVE скрыт → 0 (как DR: «XSAVE не выставлен» —
+ *                 иначе leaf1 без XSAVE противоречит leaf D)      */
+#define TNP_L1_ECX_KEEP   0x0000E3FDull
+#define TNP_L1_ECX_EMU    ((1u << 1) | (1u << 19) | (1u << 20) | \
+                           (1u << 22) | (1u << 23) | (1u << 25))
+#define TNP_EXT_EDX_CLR   (((1u << 12) - 1u) << 16)   /* EDX 16..27 */
+
 static void tnp_raw_cpuid(uint32_t leaf, uint32_t sub, uint32_t r[4])
 {
 #if defined(_MSC_VER)
@@ -98,16 +120,265 @@ void tnp_cpuid_spoof(uint32_t leaf, uint32_t sub,
     uint32_t r[4];
     tnp_raw_cpuid(leaf, sub, r);
     if (leaf == 1) {
-        r[2] |= (1u << 19) | (1u << 20) | (1u << 23) | (1u << 25)  /* SSE4.1/4.2/POPCNT/AES */
-              | (1u << 1)   /* PCLMUL */
-              | (1u << 22); /* MOVBE */
-        r[2] &= ~((1u << 28) | (1u << 27) | (1u << 26));           /* AVX/XSAVE/OSXSAVE off */
+        r[2] = (uint32_t)((r[2] & TNP_L1_ECX_KEEP) | TNP_L1_ECX_EMU);
     } else if (leaf == 7 && sub == 0) {
-        r[1] &= ~((1u << 3) | (1u << 5) | (1u << 8));              /* BMI1/AVX2/BMI2 off */
+        r[1] = 0; r[2] = 0; r[3] = 0;
     } else if (leaf == 0x80000001u) {
-        r[2] |= (1u << 5);                                         /* LZCNT on */
+        r[2] |= (1u << 5);                        /* LZCNT on */
+        r[3] &= ~TNP_EXT_EDX_CLR;
+    } else if (leaf == 0xD) {
+        r[0] = 0; r[1] = 0; r[2] = 0; r[3] = 0;
     }
     *pa = r[0]; *pb = r[1]; *pc = r[2]; *pd = r[3];
+}
+
+/* ──────────── length-декодер x86-64 (для verify_start) ────────────
+ * Полное покрытие обычных форм: ModRM/SIB/disp/imm, jcc rel32,
+ * imm-формы, F6/F7 группы, endbr. 0 = декодировать не смог.
+ * (Единая реализация для Windows-.pdata и Linux-.eh_frame walk.) */
+int tnp_insn_len(const uint8_t *p, const uint8_t *end)
+{
+    const uint8_t *s = p;
+    int rex = 0, l16 = 0;
+    while (p < end) {
+        uint8_t c = *p;
+        if (c == 0x66) { l16 = 1; p++; continue; }
+        if (c == 0x67 || c == 0x2E || c == 0x3E || c == 0x26 ||
+            c == 0x36 || c == 0x64 || c == 0x65 ||
+            c == 0xF0 || c == 0xF2 || c == 0xF3) { p++; continue; }
+        if (c >= 0x40 && c <= 0x4F) { rex = c; p++; continue; }
+        break;
+    }
+    if (p >= end) return 0;
+    int w = (rex & 8) ? 1 : 0;
+    uint8_t op = *p++;
+
+#define MODRM() do { \
+    if (p >= end) return 0; \
+    uint8_t m_ = *p++; \
+    int mod_ = m_ >> 6, rm_ = m_ & 7; \
+    if (mod_ != 3) { \
+        if (rm_ == 4) { \
+            if (p >= end) return 0; \
+            uint8_t sib_ = *p++; \
+            if (mod_ == 0 && (sib_ & 7) == 5) p += 4; \
+        } else if (mod_ == 0 && rm_ == 5) { p += 4; } \
+        else if (mod_ == 1) p += 1; \
+        else if (mod_ == 2) p += 4; \
+        if (p > end) return 0; \
+    } \
+} while (0)
+
+    /* VEX (C4/C5) и EVEX (62) — полные формы, иначе walk десинхронизи-
+     * руется на любом AVX-коде и «доверяет» ложно-позитивным сайтам
+     * (класс lea+bsr: SIB-байт F3 + REX 0F BD выглядит как lzcnt).  */
+    if (op == 0x62) {                        /* EVEX: 62 + p0,p1,p2 + op */
+        if (p + 3 >= end) return 0;
+        p += 3;
+        if (p >= end) return 0;
+        uint8_t ev = *p++;
+        MODRM();
+        if (p > end) return 0;
+        /* 0F3A-подобные EVEX-опкоды (_imm8): определить точно нельзя без
+         * карты — практично: большинство EVEX imm8 = opcode >= 0x08 с
+         * mod=11-формами у SIMD-пересечений; эвристика: известные imm8
+         * группы 0x40-0x43, 0x7B-0x7D, 0x8A, 0x8E, 0x62-0x67            */
+        if ((ev >= 0x08 && ev <= 0x0B) || (ev >= 0x40 && ev <= 0x43) ||
+            ev == 0x44 || ev == 0x4A || ev == 0x4C || ev == 0x5B ||
+            (ev >= 0x62 && ev <= 0x67) || ev == 0x75 || ev == 0x76 ||
+            (ev >= 0x7B && ev <= 0x7D) || ev == 0x8A || ev == 0x8E ||
+            ev == 0xD1 || ev == 0xD2)
+            p += 1;
+        if (p > end) return 0;
+        return (int)(p - s);
+    }
+    if (op == 0xC4) {                        /* 3-байтовый VEX           */
+        if (p + 1 >= end) return 0;
+        uint8_t map = p[0] & 0x1F;
+        p += 2;
+        if (p >= end) return 0;
+        uint8_t vop = *p++;
+        if (map == 3 || map == 2) {          /* 0F3A/0F38-like           */
+            MODRM();
+            if (p > end) return 0;
+            if (map == 3) p += 1;            /* 0F3A всегда imm8         */
+            if (p > end) return 0;
+            return (int)(p - s);
+        }
+        /* map 1 (0F) / map 0: modrm + imm8 только у известных форм */
+        MODRM();
+        if (p > end) return 0;
+        switch (vop) {
+        case 0x70: case 0x71: case 0x72: case 0x73:  /* pshuf/psrl/psld  */
+        case 0xA4: case 0xAC:                        /* shld/shrd        */
+        case 0xBA:                                   /* bt-группа        */
+        case 0xC2: case 0xC6:                        /* cmp-pd/ps, shufpd*/
+            p += 1;
+            break;
+        default:
+            break;
+        }
+        if (p > end) return 0;
+        return (int)(p - s);
+    }
+    if (op == 0xC5) {                        /* 2-байтовый VEX (map 1)   */
+        if (p >= end) return 0;
+        uint8_t vop = p[0];
+        p += 1;
+        if (p >= end) return 0;
+        vop = *p++;
+        MODRM();
+        if (p > end) return 0;
+        switch (vop) {
+        case 0x70: case 0x71: case 0x72: case 0x73:
+        case 0xA4: case 0xAC: case 0xBA: case 0xC2: case 0xC6:
+            p += 1;
+            break;
+        default:
+            break;
+        }
+        if (p > end) return 0;
+        return (int)(p - s);
+    }
+
+    if (op == 0x0F) {
+        if (p >= end) return 0;
+        op = *p++;
+        if (op == 0x38 || op == 0x3A) {
+            if (p >= end) return 0;
+            p++;                          /* третий байт 0F38/0F3A */
+            MODRM();
+            if (op == 0x3A) p += 1;      /* у 3A всегда imm8 */
+            if (p > end) return 0;
+            return (int)(p - s);
+        }
+        if (op == 0x0F) return 0;        /* 3DNow */
+        switch (op) {
+        case 0x05: case 0x07: case 0x0B: case 0x30: case 0x31: case 0x32:
+        case 0x33: case 0x34: case 0x35: case 0x37: case 0x77: case 0xA0:
+        case 0xA1: case 0xA2: case 0xA8: case 0xA9: case 0xAA: case 0xC8:
+        case 0xC9: case 0xCA: case 0xCB: case 0xCC: case 0xCD: case 0xCE:
+        case 0xCF:
+            return (int)(p - s);         /* без ModRM */
+        case 0x1E:
+            p += 1; break;               /* endbr: F3 0F 1E FA — +1 байт */
+        /* 0x1F (nop r/m) и прочие — через default с ModRM */
+        case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85:
+        case 0x86: case 0x87: case 0x88: case 0x89: case 0x8A: case 0x8B:
+        case 0x8C: case 0x8D: case 0x8E: case 0x8F: {
+            int rel = l16 ? 2 : 4;
+            p += rel;
+            return p <= end ? (int)(p - s) : 0;    /* jcc rel32/16 */
+        }
+        case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95:
+        case 0x96: case 0x97: case 0x98: case 0x99: case 0x9A: case 0x9B:
+        case 0x9C: case 0x9D: case 0x9E: case 0x9F:
+            return (int)(p - s);         /* setcc */
+        case 0xA4: case 0xAC:            /* shld/shrd, imm8 */
+            MODRM(); p += 1; break;
+        case 0xBA:                        /* bt-группа, imm8 */
+            MODRM(); p += 1; break;
+        case 0xC2: case 0xC6:            /* cmpps / cmp-psi, imm8 */
+            MODRM(); p += 1; break;
+        case 0x70: case 0x71: case 0x72: /* pshuf/psrlw..., imm8 */
+            MODRM(); p += 1; break;
+        default:
+            MODRM(); break;              /* подавляющее большинство 0F */
+        }
+        if (p > end) return 0;
+        return (int)(p - s);
+    }
+
+    switch (op) {
+    case 0x04: case 0x0C: case 0x14: case 0x1C: case 0x24: case 0x2C:
+    case 0x34: case 0x3C: case 0xA8: case 0xD4: case 0xD5:
+        p += 1; break;                   /* AL, imm8 */
+    case 0x05: case 0x0D: case 0x15: case 0x1D: case 0x25: case 0x2D:
+    case 0x35: case 0x3D: case 0xA9:
+        p += l16 ? 2 : 4; break;         /* EAX, imm32/16 */
+    case 0x68: case 0x69:                /* push imm / imul r,rm,imm32 */
+        if (op == 0x69) MODRM();
+        p += l16 ? 2 : 4; break;
+    case 0x6A: case 0x6B:                /* push imm8 / imul r,rm,imm8 */
+        if (op == 0x6B) MODRM();
+        p += 1; break;
+    case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75:
+    case 0x76: case 0x77: case 0x78: case 0x79: case 0x7A: case 0x7B:
+    case 0x7C: case 0x7D: case 0x7E: case 0x7F: case 0xEB:
+    case 0xE0: case 0xE1: case 0xE2: case 0xE3:
+        p += 1; break;                   /* jcc/loop rel8 */
+    case 0x80: case 0x82:                /* grp1, imm8 */
+        MODRM(); p += 1; break;
+    case 0x81:                           /* grp1, imm32 */
+        MODRM(); p += l16 ? 2 : 4; break;
+    case 0x83:                           /* grp1, imm8 sign-ext */
+        MODRM(); p += 1; break;
+    case 0xC0: case 0xC1:                /* shift, imm8 */
+        MODRM(); p += 1; break;
+    case 0xC2: case 0xCA:                /* ret imm16 */
+        p += 2; break;
+    case 0xC6:                           /* mov r/m8, imm8 */
+        MODRM(); p += 1; break;
+    case 0xC7:                           /* mov r/m, imm32 */
+        MODRM(); p += l16 ? 2 : 4; break;
+    case 0xC8:                           /* enter imm16, imm8 */
+        p += 3; break;
+    case 0xE8: case 0xE9:                /* call/jmp rel32 */
+        p += l16 ? 2 : 4; break;
+    case 0xB0: case 0xB1: case 0xB2: case 0xB3: case 0xB4: case 0xB5:
+    case 0xB6: case 0xB7:
+        p += 1; break;                   /* mov r8, imm8 */
+    case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: case 0xBD:
+    case 0xBE: case 0xBF:
+        p += w ? 8 : (l16 ? 2 : 4); break;   /* mov r, imm (REX.W: 8) */
+    case 0xA0: case 0xA1: case 0xA2: case 0xA3:
+        p += w ? 8 : (l16 ? 2 : 4); break;   /* moffs64 */
+    case 0xCD:
+        p += 1; break;                   /* int imm8 */
+    case 0xF6: {                         /* grp3 байт: imm8 при /0,/1 */
+        if (p >= end) return 0;
+        uint8_t m_ = *p++;
+        if ((m_ >> 6) != 3 && (m_ & 7) == 4) {   /* SIB */
+            if (p >= end) return 0;
+            uint8_t sib_ = *p++;
+            if ((m_ >> 6) == 0 && (sib_ & 7) == 5) p += 4;
+        } else if ((m_ >> 6) == 0 && (m_ & 7) == 5) p += 4;
+        else if ((m_ >> 6) == 1) p += 1;
+        else if ((m_ >> 6) == 2) p += 4;
+        if (((m_ >> 3) & 7) <= 1) p += 1;
+        break;
+    }
+    case 0xF7: {                         /* grp3 32: imm32 при /0,/1 */
+        if (p >= end) return 0;
+        uint8_t m_ = *p++;
+        if ((m_ >> 6) != 3 && (m_ & 7) == 4) {
+            if (p >= end) return 0;
+            uint8_t sib_ = *p++;
+            if ((m_ >> 6) == 0 && (sib_ & 7) == 5) p += 4;
+        } else if ((m_ >> 6) == 0 && (m_ & 7) == 5) p += 4;
+        else if ((m_ >> 6) == 1) p += 1;
+        else if ((m_ >> 6) == 2) p += 4;
+        if (((m_ >> 3) & 7) <= 1) p += l16 ? 2 : 4;
+        break;
+    }
+    default:
+        /* всё остальное: ModRM или однобайтовые */
+        if (op <= 0x3F || (op >= 0x50 && op <= 0x5F) ||
+            op == 0x63 || (op >= 0x6C && op <= 0x6F) ||
+            (op >= 0x84 && op <= 0x8F) ||
+            (op >= 0x90 && op <= 0x9F && op != 0x9B) ||
+            (op >= 0xA4 && op <= 0xA7) || (op >= 0xAA && op <= 0xAF) ||
+            (op >= 0xD0 && op <= 0xD3) || (op >= 0xD8 && op <= 0xDF) ||
+            op == 0xFE || op == 0xFF) {
+            MODRM();
+        }
+        /* 0x9B, 0xF4, 0xF5, 0xF8-0xFD, 0x98, 0x99, 0xEC-EF, 0xE4-E7... —
+           однобайтовые, ничего не добавляем */
+        break;
+    }
+#undef MODRM
+    if (p > end) return 0;
+    return (int)(p - s);
 }
 
 /* ──────────── декодер ────────────
@@ -301,6 +572,72 @@ int tnp_decode(const uint8_t *p, uint64_t pc, tnp_insn *d)
             d->imm = *q++;
             tnp_finish(d, p, q, pc);
             return 1;
+        }
+        /* ── SSE4.1/4.2 (66-формы; на Penryn — естественный #UD) ── */
+        if (op1 == 0x38 && p66) {
+            switch (op2) {
+            case 0x10: d->form = TNP_F_PBLENDVB; goto simd_rm;
+            case 0x14: d->form = TNP_F_BLENDVPS; goto simd_rm;
+            case 0x15: d->form = TNP_F_BLENDVPD; goto simd_rm;
+            case 0x17: d->form = TNP_F_PTEST;    goto simd_rm;
+            case 0x28: d->form = TNP_F_PMULDQ;   goto simd_rm;
+            case 0x29: d->form = TNP_F_PCMPEQQ;  goto simd_rm;
+            case 0x2A: d->form = TNP_F_MOVNTDQA; goto simd_rm;
+            case 0x2B: d->form = TNP_F_PACKUSDW; goto simd_rm;
+            case 0x37: d->form = TNP_F_PCMPGTQ;  goto simd_rm;
+            case 0x40: d->form = TNP_F_PMULLD;   goto simd_rm;
+            case 0x41: d->form = TNP_F_PHMINPOSUW; goto simd_rm;
+            simd_rm:
+                q += 3;
+                q = tnp_modrm(d, q, rex);
+                tnp_finish(d, p, q, pc);
+                return 1;
+            }
+        }
+        if (op1 == 0x3A && p66) {
+            /* формы с imm8: сначала опкод+modrm, потом imm */
+            switch (op2) {
+            case 0x08: d->form = TNP_F_ROUNDPS;   goto simd_imm;
+            case 0x09: d->form = TNP_F_ROUNDPD;   goto simd_imm;
+            case 0x0A: d->form = TNP_F_ROUNDSS;   goto simd_imm;
+            case 0x0B: d->form = TNP_F_ROUNDSD;   goto simd_imm;
+            case 0x0C: d->form = TNP_F_BLENDPS;   goto simd_imm;
+            case 0x0D: d->form = TNP_F_BLENDPD;   goto simd_imm;
+            case 0x21: d->form = TNP_F_INSERTPS;  goto simd_imm;
+            case 0x40: d->form = TNP_F_DPPS;      goto simd_imm;
+            case 0x41: d->form = TNP_F_DPPD;      goto simd_imm;
+            case 0x42: d->form = TNP_F_MPSADBW;   goto simd_imm;
+            simd_imm:
+                q += 3;
+                q = tnp_modrm(d, q, rex);
+                d->imm = *q++;
+                tnp_finish(d, p, q, pc);
+                return 1;
+            }
+            switch (op2) {
+            case 0x14: d->form = TNP_F_PEXTRB;    goto pextr;
+            case 0x15: d->form = TNP_F_PEXTRW;    goto pextr;
+            case 0x16: d->form = (rex & 8) ? TNP_F_PEXTRQ : TNP_F_PEXTRD;
+                       goto pextr;
+            case 0x17: d->form = TNP_F_EXTRACTPS; goto pextr;
+            pextr:
+                /* reg = xmm-источник, rm = GPR/mem-приёмник */
+                q += 3;
+                q = tnp_modrm(d, q, rex);
+                d->imm = *q++;
+                tnp_finish(d, p, q, pc);
+                return 1;
+            case 0x20: d->form = TNP_F_PINSRB;    goto pinsr;
+            case 0x22: d->form = (rex & 8) ? TNP_F_PINSRQ : TNP_F_PINSRD;
+                       goto pinsr;
+            pinsr:
+                /* reg = xmm-приёмник, rm = GPR/mem-источник */
+                q += 3;
+                q = tnp_modrm(d, q, rex);
+                d->imm = *q++;
+                tnp_finish(d, p, q, pc);
+                return 1;
+            }
         }
     }
     return 0;
@@ -724,6 +1061,328 @@ static void tnp_pclmul(tnp_regs *r, const tnp_insn *d)
     memcpy(r->xmm[d->reg & 15] + 8, &hi, 8);
 }
 
+/* ── SSE4 helpers ── */
+static uint16_t tnp_ld16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static uint32_t tnp_ld32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint64_t tnp_ld64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static void tnp_st16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
+static void tnp_st32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void tnp_st64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+
+/* ROUND-режимы (как emu.c: 0=nearest-even, 1=floor, 2=ceil, 3=trunc;
+ * MXCSR не моделируем — режим от imm, точность по host-математике)  */
+static inline float tnp_roundf(float x, int m)
+{
+    switch (m) {
+    case 1: return floorf(x);
+    case 2: return ceilf(x);
+    case 3: return truncf(x);
+    default: return nearbyintf(x);
+    }
+}
+static inline double tnp_roundd(double x, int m)
+{
+    switch (m) {
+    case 1: return floor(x);
+    case 2: return ceil(x);
+    case 3: return trunc(x);
+    default: return nearbyint(x);
+    }
+}
+
+/* ── SSE4.1/4.2 (порты блоков src/emu.c, семантика §7.3 run #106) ──
+ * d  = приёмник (xmm.reg), s1/s2 = источники, m = маска (XMM0).
+ * Флаги не трогаются (кроме PTEST — OF/SF/AF/PF=0, ZF/CF по SDM).   */
+
+static void tnp_sse4_cmpqq(tnp_regs *r, const tnp_insn *d, int is_gt)
+{
+    uint8_t *dst = r->xmm[d->reg & 15];
+    const uint8_t *s2;
+    uint8_t tmp[16];
+    if (d->rm_is_reg) s2 = r->xmm[d->rm_reg & 15];
+    else { memcpy(tmp, tnp_rm_addr(r, d), 16); s2 = tmp; }
+    const uint8_t *s1 = dst;                  /* dst==src1 (алиасинг OK) */
+    uint8_t out[16];
+    for (int qq = 0; qq < 2; qq++) {
+        int64_t a = (int64_t)tnp_ld64(s1 + qq*8);
+        int64_t b = (int64_t)tnp_ld64(s2 + qq*8);
+        int cond = is_gt ? (a > b) : (a == b);
+        uint64_t v = cond ? ~(uint64_t)0 : 0;
+        tnp_st64(out + qq*8, v);
+    }
+    memcpy(dst, out, 16);
+}
+
+static void tnp_sse4_pmul(tnp_regs *r, const tnp_insn *d, int is_dq)
+{
+    uint8_t *dst = r->xmm[d->reg & 15];
+    const uint8_t *s2;
+    uint8_t tmp[16];
+    if (d->rm_is_reg) s2 = r->xmm[d->rm_reg & 15];
+    else { memcpy(tmp, tnp_rm_addr(r, d), 16); s2 = tmp; }
+    uint8_t out[16];
+    if (is_dq) {
+        for (int i = 0; i < 2; i++)
+            tnp_st64(out + i*8, (uint64_t)((int64_t)(int32_t)tnp_ld32(dst + i*8) *
+                                           (int64_t)(int32_t)tnp_ld32(s2 + i*8)));
+    } else {
+        for (int i = 0; i < 4; i++)
+            tnp_st32(out + i*4, (uint32_t)((int64_t)(int32_t)tnp_ld32(dst + i*4) *
+                                           (int64_t)(int32_t)tnp_ld32(s2 + i*4)));
+    }
+    memcpy(dst, out, 16);
+}
+
+static void tnp_sse4_packusdw(tnp_regs *r, const tnp_insn *d)
+{
+    uint8_t *dst = r->xmm[d->reg & 15];
+    const uint8_t *s2;
+    uint8_t tmp[16];
+    if (d->rm_is_reg) s2 = r->xmm[d->rm_reg & 15];
+    else { memcpy(tmp, tnp_rm_addr(r, d), 16); s2 = tmp; }
+    uint8_t out[16];
+    for (int i = 0; i < 4; i++) {
+        int32_t a = (int32_t)tnp_ld32(dst + i*4);
+        int32_t b = (int32_t)tnp_ld32(s2 + i*4);
+        uint16_t ua = a < 0 ? 0 : (a > 65535 ? 65535 : (uint16_t)a);
+        uint16_t ub = b < 0 ? 0 : (b > 65535 ? 65535 : (uint16_t)b);
+        tnp_st16(out + i*2, ua);
+        tnp_st16(out + 8 + i*2, ub);
+    }
+    memcpy(dst, out, 16);
+}
+
+static void tnp_sse4_phminposuw(tnp_regs *r, const tnp_insn *d)
+{
+    uint8_t out[16];
+    const uint8_t *s1;
+    uint8_t tmp[16];
+    if (d->rm_is_reg) s1 = r->xmm[d->rm_reg & 15];
+    else { memcpy(tmp, tnp_rm_addr(r, d), 16); s1 = tmp; }
+    uint16_t mv = 0xFFFF; int mi = 0;
+    for (int i = 0; i < 8; i++) {
+        uint16_t v = tnp_ld16(s1 + i*2);
+        if (v < mv) { mv = v; mi = i; }
+    }
+    memset(out, 0, 16);
+    tnp_st16(out, mv);
+    out[2] = (uint8_t)mi;
+    memcpy(r->xmm[d->reg & 15], out, 16);
+}
+
+static void tnp_sse4_mpsadbw(tnp_regs *r, const tnp_insn *d)
+{
+    uint8_t *dst = r->xmm[d->reg & 15];
+    const uint8_t *s2;
+    uint8_t tmp[16];
+    if (d->rm_is_reg) s2 = r->xmm[d->rm_reg & 15];
+    else { memcpy(tmp, tnp_rm_addr(r, d), 16); s2 = tmp; }
+    uint8_t out[16];
+    int offA = ((d->imm >> 2) & 1) * 4;
+    int offB = (d->imm & 3) * 4;
+    for (int j = 0; j < 8; j++) {
+        unsigned s = 0;
+        for (int k = 0; k < 4; k++) {
+            int a = dst[offA + j + k], b = s2[offB + k];
+            s += (unsigned)(a > b ? a - b : b - a);
+        }
+        tnp_st16(out + j*2, (uint16_t)s);
+    }
+    memcpy(dst, out, 16);
+}
+
+static void tnp_sse4_ptest(tnp_regs *r, const tnp_insn *d)
+{
+    const uint8_t *s1 = r->xmm[d->reg & 15];
+    const uint8_t *s2;
+    uint8_t tmp[16];
+    if (d->rm_is_reg) s2 = r->xmm[d->rm_reg & 15];
+    else { memcpy(tmp, tnp_rm_addr(r, d), 16); s2 = tmp; }
+    int zf = 1, cf = 1;
+    for (int i = 0; i < 16; i++) {
+        if (s1[i] & s2[i]) zf = 0;
+        if (~s1[i] & s2[i]) cf = 0;
+    }
+    uint32_t fl = (uint32_t)r->flags & ~0x8D5u;   /* OF/SF/AF/PF/CF = 0 */
+    if (zf) fl |= 0x40;
+    if (cf) fl |= 0x01;
+    r->flags = fl;
+}
+
+/* маска XMM0 — неявный операнд BLENDV/PBLENDVB */
+static void tnp_sse4_blendv(tnp_regs *r, const tnp_insn *d, int esz)
+{
+    uint8_t *dst = r->xmm[d->reg & 15];
+    const uint8_t *s2;
+    uint8_t tmp[16];
+    if (d->rm_is_reg) s2 = r->xmm[d->rm_reg & 15];
+    else { memcpy(tmp, tnp_rm_addr(r, d), 16); s2 = tmp; }
+    const uint8_t *m = r->xmm[0];               /* неявный XMM0 */
+    int n = 16 / esz;
+    uint8_t out[16];
+    for (int i = 0; i < n; i++) {
+        const uint8_t *mb = m + i*esz;
+        int sign = (esz == 4) ? (int)(tnp_ld32(mb) >> 31)
+                 : (esz == 8) ? (int)(tnp_ld64(mb) >> 63)
+                 : (m[i] & 0x80);
+        memcpy(out + i*esz, sign ? s2 + i*esz : dst + i*esz, esz);
+    }
+    memcpy(dst, out, 16);
+}
+
+/* ROUNDPS/PD — полные лейны; ROUNDSS/SD — лейн0 из rm, остальное из dst */
+static void tnp_sse4_round(tnp_regs *r, const tnp_insn *d)
+{
+    uint8_t *dst = r->xmm[d->reg & 15];
+    const uint8_t *s2;
+    uint8_t tmp[16];
+    if (d->rm_is_reg) s2 = r->xmm[d->rm_reg & 15];
+    else { memcpy(tmp, tnp_rm_addr(r, d), 16); s2 = tmp; }
+    int md = (int)(d->imm & 3);
+    uint8_t out[16];
+    switch (d->form) {
+    case TNP_F_ROUNDPS:
+        /* SRC = rm-операнд (s2), DEST = xmm.reg — SDM ROUNDPS/PD */
+        for (int i = 0; i < 4; i++) {
+            float v; memcpy(&v, s2 + i*4, 4);
+            float o = tnp_roundf(v, md);
+            memcpy(out + i*4, &o, 4);
+        }
+        break;
+    case TNP_F_ROUNDPD:
+        for (int i = 0; i < 2; i++) {
+            double v; memcpy(&v, s2 + i*8, 8);
+            double o = tnp_roundd(v, md);
+            memcpy(out + i*8, &o, 8);
+        }
+        break;
+    case TNP_F_ROUNDSS:
+        memcpy(out, dst, 16);
+        { float v; memcpy(&v, s2, 4);
+          float o = tnp_roundf(v, md);
+          memcpy(out, &o, 4); }
+        break;
+    default: /* TNP_F_ROUNDSD */
+        memcpy(out, dst, 16);
+        { double v; memcpy(&v, s2, 8);
+          double o = tnp_roundd(v, md);
+          memcpy(out, &o, 8); }
+        break;
+    }
+    memcpy(dst, out, 16);
+}
+
+static void tnp_sse4_blendimm(tnp_regs *r, const tnp_insn *d)
+{
+    uint8_t *dst = r->xmm[d->reg & 15];
+    const uint8_t *s2;
+    uint8_t tmp[16];
+    if (d->rm_is_reg) s2 = r->xmm[d->rm_reg & 15];
+    else { memcpy(tmp, tnp_rm_addr(r, d), 16); s2 = tmp; }
+    int esz = (d->form == TNP_F_BLENDPD) ? 8 : 4;
+    int n = 16 / esz;
+    for (int i = 0; i < n; i++)
+        memcpy(dst + i*esz, (d->imm & (1u << i)) ? s2 + i*esz : dst + i*esz,
+               esz);
+}
+
+static void tnp_sse4_dp(tnp_regs *r, const tnp_insn *d)
+{
+    uint8_t *dst = r->xmm[d->reg & 15];
+    const uint8_t *s2;
+    uint8_t tmp[16];
+    if (d->rm_is_reg) s2 = r->xmm[d->rm_reg & 15];
+    else { memcpy(tmp, tnp_rm_addr(r, d), 16); s2 = tmp; }
+    uint8_t out[16];
+    memset(out, 0, 16);
+    if (d->form == TNP_F_DPPS) {
+        float sum = 0.0f;
+        for (int i = 0; i < 4; i++)
+            if (d->imm & (1 << (4+i))) {
+                float a, b;
+                memcpy(&a, dst + i*4, 4); memcpy(&b, s2 + i*4, 4);
+                sum = (float)(sum + (float)(a * b));
+            }
+        for (int i = 0; i < 4; i++)
+            if (d->imm & (1 << i)) memcpy(out + i*4, &sum, 4);
+    } else {
+        double sum = 0.0;
+        for (int i = 0; i < 2; i++)
+            if (d->imm & (1 << (4+i))) {
+                double a, b;
+                memcpy(&a, dst + i*8, 8); memcpy(&b, s2 + i*8, 8);
+                sum = sum + a * b;
+            }
+        for (int i = 0; i < 2; i++)
+            if (d->imm & (1 << i)) memcpy(out + i*8, &sum, 8);
+    }
+    memcpy(dst, out, 16);
+}
+
+static void tnp_sse4_insertps(tnp_regs *r, const tnp_insn *d)
+{
+    uint8_t *dst = r->xmm[d->reg & 15];
+    const uint8_t *s2;
+    uint8_t tmp[16];
+    if (d->rm_is_reg) s2 = r->xmm[d->rm_reg & 15];
+    else { memcpy(tmp, tnp_rm_addr(r, d), 16); s2 = tmp; }
+    int zmask = (int)(d->imm & 0xF);
+    int dsel  = (int)((d->imm >> 4) & 3);
+    int ssel  = (int)((d->imm >> 6) & 3);
+    uint32_t v = tnp_ld32(s2 + ssel*4);
+    uint8_t out[16];
+    memset(out, 0, 16);
+    for (int i = 0; i < 4; i++) {
+        uint32_t val = tnp_ld32(dst + i*4);
+        if (zmask & (1 << i)) val = 0;
+        else if (i == dsel)   val = v;
+        tnp_st32(out + i*4, val);
+    }
+    memcpy(dst, out, 16);
+}
+
+/* extract-семья: reg = xmm-источник, rm = GPR/mem-приёмник */
+static void tnp_sse4_pextr(tnp_regs *r, const tnp_insn *d)
+{
+    const uint8_t *sv = r->xmm[d->reg & 15];
+    int esz;
+    switch (d->form) {
+    case TNP_F_PEXTRB: esz = 1; break;
+    case TNP_F_PEXTRW: esz = 2; break;
+    case TNP_F_PEXTRQ: esz = 8; break;
+    default:           esz = 4; break;   /* PEXTRD и EXTRACTPS */
+    }
+    uint64_t v;
+    if (esz == 1)      v = sv[d->imm & 15];
+    else if (esz == 2) v = tnp_ld16(sv + (d->imm & 7) * 2);
+    else if (esz == 8) v = tnp_ld64(sv + (d->imm & 1) * 8);
+    else               v = tnp_ld32(sv + (d->imm & 3) * 4);
+    if (d->rm_is_reg) {
+        r->gpr[d->rm_reg] = v;               /* нул-расширение в GPR */
+    } else {
+        uint8_t *mem = tnp_rm_addr(r, d);
+        memcpy(mem, &v, esz);
+    }
+}
+
+/* insert-семья: reg = xmm-приёмник, rm = GPR/mem-источник */
+static void tnp_sse4_pinsr(tnp_regs *r, const tnp_insn *d)
+{
+    uint8_t *dst = r->xmm[d->reg & 15];
+    int esz = (d->form == TNP_F_PINSRB) ? 1
+            : (d->form == TNP_F_PINSRQ) ? 8 : 4;
+    uint64_t v = tnp_src_val(r, d, esz == 1 ? 1 : esz);
+    if (esz == 1)         dst[d->imm & 15] = (uint8_t)v;
+    else if (esz == 4)    tnp_st32(dst + (d->imm & 3) * 4, (uint32_t)v);
+    else                  tnp_st64(dst + (d->imm & 1) * 8, v);
+}
+
+static void tnp_sse4_movntdqa(tnp_regs *r, const tnp_insn *d)
+{
+    if (d->rm_is_reg) return;                /* mem-only форма */
+    memcpy(r->xmm[d->reg & 15], tnp_rm_addr(r, d), 16);
+}
+
 /* ──────────── диспетчер эмуляции ──────────── */
 int tnp_emulate_regs(tnp_regs *r, const tnp_insn *d)
 {
@@ -806,6 +1465,63 @@ int tnp_emulate_regs(tnp_regs *r, const tnp_insn *d)
         return 1;
     case TNP_F_PCLMULQDQ:
         tnp_pclmul(r, d);
+        return 1;
+    /* ── SSE4.1/4.2 ── */
+    case TNP_F_PTEST:
+        tnp_sse4_ptest(r, d);
+        return 1;
+    case TNP_F_PCMPEQQ:
+        tnp_sse4_cmpqq(r, d, 0);
+        return 1;
+    case TNP_F_PCMPGTQ:
+        tnp_sse4_cmpqq(r, d, 1);
+        return 1;
+    case TNP_F_PMULDQ:
+        tnp_sse4_pmul(r, d, 1);
+        return 1;
+    case TNP_F_PMULLD:
+        tnp_sse4_pmul(r, d, 0);
+        return 1;
+    case TNP_F_PACKUSDW:
+        tnp_sse4_packusdw(r, d);
+        return 1;
+    case TNP_F_PHMINPOSUW:
+        tnp_sse4_phminposuw(r, d);
+        return 1;
+    case TNP_F_MOVNTDQA:
+        tnp_sse4_movntdqa(r, d);
+        return 1;
+    case TNP_F_PBLENDVB:
+        tnp_sse4_blendv(r, d, 1);
+        return 1;
+    case TNP_F_BLENDVPS:
+        tnp_sse4_blendv(r, d, 4);
+        return 1;
+    case TNP_F_BLENDVPD:
+        tnp_sse4_blendv(r, d, 8);
+        return 1;
+    case TNP_F_ROUNDPS: case TNP_F_ROUNDPD:
+    case TNP_F_ROUNDSS: case TNP_F_ROUNDSD:
+        tnp_sse4_round(r, d);
+        return 1;
+    case TNP_F_BLENDPS: case TNP_F_BLENDPD:
+        tnp_sse4_blendimm(r, d);
+        return 1;
+    case TNP_F_DPPS: case TNP_F_DPPD:
+        tnp_sse4_dp(r, d);
+        return 1;
+    case TNP_F_MPSADBW:
+        tnp_sse4_mpsadbw(r, d);
+        return 1;
+    case TNP_F_INSERTPS:
+        tnp_sse4_insertps(r, d);
+        return 1;
+    case TNP_F_PEXTRB: case TNP_F_PEXTRW: case TNP_F_PEXTRD:
+    case TNP_F_PEXTRQ: case TNP_F_EXTRACTPS:
+        tnp_sse4_pextr(r, d);
+        return 1;
+    case TNP_F_PINSRB: case TNP_F_PINSRD: case TNP_F_PINSRQ:
+        tnp_sse4_pinsr(r, d);
         return 1;
     default:
         return 0;
@@ -908,6 +1624,7 @@ static void tnp_maybe_patch(tnp_site *s)
 
 int tnp_trap(uintptr_t pc, tnp_regs *regs, uint64_t *next_ip)
 {
+    if (tnp_os.now_ms != NULL) tnp_trap_tick = tnp_os.now_ms(&tnp_os);
     if (tnp_os.log) tnp_os.log(&tnp_os, "TRAP: enter\n");
     tnp_site *s = tnp_site_lookup(pc);
     if (s == NULL) {

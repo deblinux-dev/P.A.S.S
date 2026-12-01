@@ -141,6 +141,7 @@ static void os_flush(tnp_os_t *os, void *addr, size_t len)
 }
 static void os_lock(tnp_os_t *os)   { (void)os; EnterCriticalSection(&tnp_lock); }
 static void os_unlock(tnp_os_t *os) { (void)os; LeaveCriticalSection(&tnp_lock); }
+static uint64_t os_now_ms(tnp_os_t *os) { (void)os; return (uint64_t)GetTickCount(); }
 
 /* ──────────── CONTEXT ↔ tnp_regs ────────────
  * Порядок Rax..R15 в CONTEXT = порядку кодировки 0..15.        */
@@ -173,40 +174,48 @@ static void regs_to_ctx(tnp_regs *r, CONTEXT *c, int with_xmm)
 /* ──────────── VEH ──────────── */
 static HINSTANCE tnp_self = NULL;    /* база pass_tnp.dll (для скана) */
 
-/* имя модуля + смещение для адреса (диагностика VEH) */
-static const char *tnp_mod_of(uintptr_t addr, DWORD *off)
+/* ── предвычисленная таблица модулей ──
+ * VEH не должен звать функции с loader/heap-lock'ами (CreateToolhelp-
+ * 32Snapshot) — исключение может прийти из кода под локом. Таблица
+ * строится на init (и в стороже HANGWATCH), VEH — только lookup.  */
+typedef struct { uintptr_t lo, hi; char name[48]; } tnpmod_t;
+static tnpmod_t tnp_mods[96];
+static int tnp_nmods;
+
+static void tnp_build_module_table(void)
 {
-    static char name[32];
-    static DWORD cached_lo, cached_hi; static const char *cached_name;
-    if (cached_name && addr >= cached_lo && addr < cached_hi) {
-        *off = (DWORD)(addr - cached_lo);
-        return cached_name;
-    }
+    tnp_nmods = 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE,
                                            GetCurrentProcessId());
-    *off = 0;
-    if (snap == INVALID_HANDLE_VALUE) return "?";
+    if (snap == INVALID_HANDLE_VALUE) return;
     MODULEENTRY32W me;
     me.dwSize = sizeof(me);
-    const char *r = "?";
     if (Module32FirstW(snap, &me)) {
         do {
-            uintptr_t b = (uintptr_t)me.modBaseAddr;
-            if (addr >= b && addr < b + me.modBaseSize) {
-                size_t i = 0;
-                for (; i < sizeof(name) - 1 && me.szModule[i]; i++)
-                    name[i] = (char)me.szModule[i];
-                name[i] = 0;
-                cached_lo = b; cached_hi = b + me.modBaseSize;
-                cached_name = name;
-                *off = (DWORD)(addr - b);
-                r = name;
+            if (tnp_nmods >= (int)(sizeof(tnp_mods) / sizeof(tnp_mods[0])))
                 break;
-            }
+            tnpmod_t *m = &tnp_mods[tnp_nmods++];
+            m->lo = (uintptr_t)me.modBaseAddr;
+            m->hi = m->lo + me.modBaseSize;
+            size_t i = 0;
+            for (; i < sizeof(m->name) - 1 && me.szModule[i]; i++)
+                m->name[i] = (char)me.szModule[i];
+            m->name[i] = 0;
         } while (Module32NextW(snap, &me));
     }
     CloseHandle(snap);
-    return r;
+}
+
+/* имя модуля + смещение для адреса (только lookup, без сисколлов) */
+static const char *tnp_mod_of(uintptr_t addr, DWORD *off)
+{
+    *off = 0;
+    for (int i = 0; i < tnp_nmods; i++)
+        if (addr >= tnp_mods[i].lo && addr < tnp_mods[i].hi) {
+            *off = (DWORD)(addr - tnp_mods[i].lo);
+            return tnp_mods[i].name;
+        }
+    return "?";
 }
 
 static LONG NTAPI tnp_veh(PEXCEPTION_POINTERS ep)
@@ -312,179 +321,8 @@ static LONG NTAPI tnp_veh(PEXCEPTION_POINTERS ep)
  * начала функции (RANGE из .pdata) до кандидата — точно совпали =
  * настоящая граница. Вне .pdata (JIT-память) — доверяем.                */
 
-/* длина инструкции x86-64, 0 = не смогли декодировать */
-static int insn_len64(const uint8_t *p, const uint8_t *end)
-{
-    const uint8_t *s = p;
-    int rex = 0, l16 = 0;
-    while (p < end) {
-        uint8_t c = *p;
-        if (c == 0x66) { l16 = 1; p++; continue; }
-        if (c == 0x67 || c == 0x2E || c == 0x3E || c == 0x26 ||
-            c == 0x36 || c == 0x64 || c == 0x65 ||
-            c == 0xF0 || c == 0xF2 || c == 0xF3) { p++; continue; }
-        if (c >= 0x40 && c <= 0x4F) { rex = c; p++; continue; }
-        break;
-    }
-    if (p >= end) return 0;
-    int w = (rex & 8) ? 1 : 0;
-    uint8_t op = *p++;
-
-#define MODRM() do { \
-    if (p >= end) return 0; \
-    uint8_t m_ = *p++; \
-    int mod_ = m_ >> 6, rm_ = m_ & 7; \
-    if (mod_ != 3) { \
-        if (rm_ == 4) { \
-            if (p >= end) return 0; \
-            uint8_t sib_ = *p++; \
-            if (mod_ == 0 && (sib_ & 7) == 5) p += 4; \
-        } else if (mod_ == 0 && rm_ == 5) { p += 4; } \
-        else if (mod_ == 1) p += 1; \
-        else if (mod_ == 2) p += 4; \
-        if (p > end) return 0; \
-    } \
-} while (0)
-
-    if (op == 0x0F) {
-        if (p >= end) return 0;
-        op = *p++;
-        if (op == 0x38 || op == 0x3A) {
-            if (p >= end) return 0;
-            uint8_t op3 = *p++;
-            MODRM();
-            if (op == 0x3A) p += 1;      /* у 3A всегда imm8 */
-            if (p > end) return 0;
-            return (int)(p - s);
-        }
-        if (op == 0x0F) return 0;        /* 3DNow */
-        switch (op) {
-        case 0x05: case 0x07: case 0x0B: case 0x30: case 0x31: case 0x32:
-        case 0x33: case 0x34: case 0x35: case 0x37: case 0x77: case 0xA0:
-        case 0xA1: case 0xA2: case 0xA8: case 0xA9: case 0xAA: case 0xC8:
-        case 0xC9: case 0xCA: case 0xCB: case 0xCC: case 0xCD: case 0xCE:
-        case 0xCF:
-            return (int)(p - s);         /* без ModRM */
-        case 0x1E:
-            p += 1; break;               /* endbr: F3 0F 1E FA — +1 байт */
-        /* 0x1F (nop r/m) и прочие — через default с ModRM */
-        case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85:
-        case 0x86: case 0x87: case 0x88: case 0x89: case 0x8A: case 0x8B:
-        case 0x8C: case 0x8D: case 0x8E: case 0x8F: {
-            int rel = l16 ? 2 : 4;
-            p += rel;
-            return p <= end ? (int)(p - s) : 0;    /* jcc rel32/16 */
-        }
-        case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95:
-        case 0x96: case 0x97: case 0x98: case 0x99: case 0x9A: case 0x9B:
-        case 0x9C: case 0x9D: case 0x9E: case 0x9F:
-            return (int)(p - s);         /* setcc */
-        case 0xA4: case 0xAC:            /* shld/shrd, imm8 */
-            MODRM(); p += 1; break;
-        case 0xBA:                        /* bt-группа, imm8 */
-            MODRM(); p += 1; break;
-        case 0xC2: case 0xC6:            /* cmpps / cmp-psi, imm8 */
-            MODRM(); p += 1; break;
-        case 0x70: case 0x71: case 0x72: /* pshuf/psrlw..., imm8 */
-            MODRM(); p += 1; break;
-        default:
-            MODRM(); break;              /* подавляющее большинство 0F */
-        }
-        if (p > end) return 0;
-        return (int)(p - s);
-    }
-
-    switch (op) {
-    case 0x04: case 0x0C: case 0x14: case 0x1C: case 0x24: case 0x2C:
-    case 0x34: case 0x3C: case 0xA8: case 0xD4: case 0xD5:
-        p += 1; break;                   /* AL, imm8 */
-    case 0x05: case 0x0D: case 0x15: case 0x1D: case 0x25: case 0x2D:
-    case 0x35: case 0x3D: case 0xA9:
-        p += l16 ? 2 : 4; break;         /* EAX, imm32/16 */
-    case 0x68: case 0x69:                /* push imm / imul r,rm,imm32 */
-        if (op == 0x69) MODRM();
-        p += l16 ? 2 : 4; break;
-    case 0x6A: case 0x6B:                /* push imm8 / imul r,rm,imm8 */
-        if (op == 0x6B) MODRM();
-        p += 1; break;
-    case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75:
-    case 0x76: case 0x77: case 0x78: case 0x79: case 0x7A: case 0x7B:
-    case 0x7C: case 0x7D: case 0x7E: case 0x7F: case 0xEB:
-    case 0xE0: case 0xE1: case 0xE2: case 0xE3:
-        p += 1; break;                   /* jcc/loop rel8 */
-    case 0x80: case 0x82:                /* grp1, imm8 */
-        MODRM(); p += 1; break;
-    case 0x81:                           /* grp1, imm32 */
-        MODRM(); p += l16 ? 2 : 4; break;
-    case 0x83:                           /* grp1, imm8 sign-ext */
-        MODRM(); p += 1; break;
-    case 0xC0: case 0xC1:                /* shift, imm8 */
-        MODRM(); p += 1; break;
-    case 0xC2: case 0xCA:                /* ret imm16 */
-        p += 2; break;
-    case 0xC6:                           /* mov r/m8, imm8 */
-        MODRM(); p += 1; break;
-    case 0xC7:                           /* mov r/m, imm32 */
-        MODRM(); p += l16 ? 2 : 4; break;
-    case 0xC8:                           /* enter imm16, imm8 */
-        p += 3; break;
-    case 0xE8: case 0xE9:                /* call/jmp rel32 */
-        p += l16 ? 2 : 4; break;
-    case 0xB0: case 0xB1: case 0xB2: case 0xB3: case 0xB4: case 0xB5:
-    case 0xB6: case 0xB7:
-        p += 1; break;                   /* mov r8, imm8 */
-    case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: case 0xBD:
-    case 0xBE: case 0xBF:
-        p += w ? 8 : (l16 ? 2 : 4); break;   /* mov r, imm (REX.W: 8) */
-    case 0xA0: case 0xA1: case 0xA2: case 0xA3:
-        p += w ? 8 : (l16 ? 2 : 4); break;   /* moffs64 */
-    case 0xCD:
-        p += 1; break;                   /* int imm8 */
-    case 0xF6: {                         /* grp3 байт: imm8 при /0,/1 */
-        if (p >= end) return 0;
-        uint8_t m_ = *p++;
-        if ((m_ >> 6) != 3 && (m_ & 7) == 4) {   /* SIB */
-            if (p >= end) return 0;
-            uint8_t sib_ = *p++;
-            if ((m_ >> 6) == 0 && (sib_ & 7) == 5) p += 4;
-        } else if ((m_ >> 6) == 0 && (m_ & 7) == 5) p += 4;
-        else if ((m_ >> 6) == 1) p += 1;
-        else if ((m_ >> 6) == 2) p += 4;
-        if (((m_ >> 3) & 7) <= 1) p += 1;
-        break;
-    }
-    case 0xF7: {                         /* grp3 32: imm32 при /0,/1 */
-        if (p >= end) return 0;
-        uint8_t m_ = *p++;
-        if ((m_ >> 6) != 3 && (m_ & 7) == 4) {
-            if (p >= end) return 0;
-            uint8_t sib_ = *p++;
-            if ((m_ >> 6) == 0 && (sib_ & 7) == 5) p += 4;
-        } else if ((m_ >> 6) == 0 && (m_ & 7) == 5) p += 4;
-        else if ((m_ >> 6) == 1) p += 1;
-        else if ((m_ >> 6) == 2) p += 4;
-        if (((m_ >> 3) & 7) <= 1) p += l16 ? 2 : 4;
-        break;
-    }
-    default:
-        /* всё остальное: ModRM или однобайтовые */
-        if ((op >= 0x00 && op <= 0x3F) || (op >= 0x50 && op <= 0x5F) ||
-            op == 0x63 || (op >= 0x6C && op <= 0x6F) ||
-            (op >= 0x84 && op <= 0x8F) ||
-            (op >= 0x90 && op <= 0x9F && op != 0x9B) ||
-            (op >= 0xA4 && op <= 0xA7) || (op >= 0xAA && op <= 0xAF) ||
-            (op >= 0xD0 && op <= 0xD3) || (op >= 0xD8 && op <= 0xDF) ||
-            op == 0xFE || op == 0xFF) {
-            MODRM();
-        }
-        /* 0x9B, 0xF4, 0xF5, 0xF8-0xFD, 0x98, 0x99, 0xEC-EF, 0xE4-E7... —
-           однобайтовые, ничего не добавляем */
-        break;
-    }
-#undef MODRM
-    if (p > end) return 0;
-    return (int)(p - s);
-}
+/* length-декодер перенесён в tnp_core.c (tnp_insn_len) — единая
+ * реализация с Linux-ригом .eh_frame. */
 
 static int tnp_verify_start(tnp_os_t *os, uintptr_t addr)
 {
@@ -539,11 +377,13 @@ static int tnp_verify_start(tnp_os_t *os, uintptr_t addr)
     uint8_t *p = mbase + rf->BeginAddress;
     uint8_t *fe = mbase + rf->EndAddress;
     while ((uintptr_t)p < addr) {
-        int n = insn_len64(p, fe);
-        if (n <= 0) return 1;
-        /* декодер не смог (пробел покрытия) — доверяем сайту:
-           доказанные FP-байты (disp/imm чужих инструкций) отбраковываются
-           ниже по несовпадению, а здесь мы лишь не уверены          */
+        int n = tnp_insn_len(p, fe);
+        if (n <= 0) return 0;
+        /* декодер не смог (пробел покрытия) — ОТКАЗ сайту (раньше был
+           trust → ud2 попадал в середину пары инструкций и ломал код:
+           класс lea+bsr, SIB=F3 + REX 0F BD выглядит как lzcnt).
+           Пропущенный сайт безопаснее: он либо естественно #UD, либо
+           — в худшем случае — BSF-семантика на Penryn, локально.    */
         p += n;
         if ((uintptr_t)p > addr) return 0;
         /* walk прошёл МИМО сайта → байты внутри чужой инструкции → FP */
@@ -766,6 +606,135 @@ static void tnp_inject(HANDLE hproc)
     VirtualFreeEx(hproc, rem, 0, MEM_RELEASE);
 }
 
+
+/* ──────────── HANGWATCH (TNP): сторож + дамп стеков потоков ────────────
+ * bun под спуфом блокировался (B-2042) БЕЗ единого исключения — снимаем
+ * стеки сами: раз в секунду сторож проверяет тик последней ловушки;
+ * тишина дольше PASS_TNP_HANGSEC секунд → для каждого потока:
+ * SuspendThread → GetThreadContext → pc + скан стека (64 КБ) на адреса
+ * модулей → в лог как [HANGW]. PASS_TNP_NOHANGWATCH=1 — выключить.   */
+static void tnp_hangwatch_log(const char *fmt, ...)
+{
+    if (tnp_logh == INVALID_HANDLE_VALUE) return;
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _snprintf(buf, sizeof(buf) - 1, "[%lu] ", (unsigned long)GetTickCount());
+    if (n > 0 && n < (int)sizeof(buf))
+        n += _vsnprintf(buf + n, sizeof(buf) - n - 1, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    buf[sizeof(buf) - 1] = 0;
+    EnterCriticalSection(&tnp_lock);
+    DWORD wr;
+    WriteFile(tnp_logh, buf, (DWORD)n, &wr, NULL);
+    LeaveCriticalSection(&tnp_lock);
+}
+
+/* адрес читаемого qword (без AV — __try) */
+static int tnp_read_qword(uintptr_t a, uint64_t *out)
+{
+    __try { *out = *(volatile uint64_t *)a; return 1; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+static void tnp_dump_thread(DWORD tid, HANDLE th)
+{
+    CONTEXT c;
+    memset(&c, 0, sizeof(c));
+    c.ContextFlags = CONTEXT_FULL;
+    if (!GetThreadContext(th, &c)) {
+        tnp_hangwatch_log("[HANGW] tid=%lu: GetThreadContext отказ\r\n",
+                          (unsigned long)tid);
+        return;
+    }
+    DWORD pcoff = 0;
+    const char *pcmod = tnp_mod_of((uintptr_t)c.Rip, &pcoff);
+    tnp_hangwatch_log("[HANGW] tid=%lu pc=%s+0x%lx rsp=%p\r\n",
+                      (unsigned long)tid, pcmod, (unsigned long)pcoff,
+                      (void *)(uintptr_t)c.Rsp);
+    if (!c.Rsp) return;
+    /* скан стека: адреса модулей = вероятные фреймы вызова */
+    char line[512];
+    int n = _snprintf(line, sizeof(line) - 1, "[HANGW] tid=%lu stack:",
+                      (unsigned long)tid);
+    int shown = 0;
+    for (uintptr_t q = (uintptr_t)c.Rsp & ~(uintptr_t)7;
+         q + 8 <= (uintptr_t)c.Rsp + 0x10000 && n < (int)sizeof(line) - 40;
+         q += 8) {
+        uint64_t v;
+        if (!tnp_read_qword(q, &v)) break;
+        DWORD o2 = 0;
+        const char *m = tnp_mod_of((uintptr_t)v, &o2);
+        if (m[0] != '?') {
+            int k = _snprintf(line + n, sizeof(line) - n - 1,
+                              " %s+%lx", m, (unsigned long)o2);
+            if (k <= 0) break;
+            n += k;
+            if (++shown >= 24) break;
+        }
+    }
+    if (n > 0 && shown > 0) {
+        line[n] = 0;
+        tnp_hangwatch_log("%s\r\n", line);
+    }
+}
+
+static DWORD WINAPI tnp_hangwatch(LPVOID arg)
+{
+    (void)arg;
+    DWORD hangsec = 15;
+    char buf[16];
+    if (GetEnvironmentVariableA("PASS_TNP_HANGSEC", buf, sizeof(buf)) > 0)
+        hangsec = (DWORD)atoi(buf);
+    if (hangsec == 0) return 0;              /* выключен */
+    int dumped_this_silence = 0;
+    uint64_t prev_tick = tnp_last_trap_tick();
+    for (;;) {
+        Sleep(1000);
+        uint64_t last = tnp_last_trap_tick();
+        uint64_t now  = (uint64_t)GetTickCount();
+        if (last != prev_tick) {          /* активность вернулась */
+            prev_tick = last;
+            dumped_this_silence = 0;
+            continue;
+        }
+        if (dumped_this_silence) continue;      /* один дамп на эпизод тишины */
+        if (now <= last || now - last < (uint64_t)hangsec * 1000ull) continue;
+        dumped_this_silence = 1;
+        tnp_hangwatch_log("[HANGW] == такт: ловушек нет %lu мс — дамп потоков\r\n",
+                          (unsigned long)(now - last));
+        tnp_build_module_table();            /* свежие модули для RVA */
+        /* все потоки процесса */
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE) continue;
+        DWORD pid = GetCurrentProcessId();
+        THREADENTRY32 te;
+        te.dwSize = sizeof(te);
+        if (Thread32First(snap, &te)) {
+            do {
+                if (te.th32OwnerProcessID != pid) continue;
+                DWORD me_tid = GetCurrentThreadId();
+                if (te.th32ThreadID == me_tid) continue;
+                HANDLE th = OpenThread(THREAD_SUSPEND_RESUME |
+                                       THREAD_GET_CONTEXT |
+                                       THREAD_QUERY_INFORMATION, FALSE,
+                                       te.th32ThreadID);
+                if (th == NULL) continue;
+                DWORD susp = SuspendThread(th);
+                if (susp != (DWORD)-1) {
+                    tnp_dump_thread(te.th32ThreadID, th);
+                    ResumeThread(th);
+                }
+                CloseHandle(th);
+            } while (Thread32Next(snap, &te));
+        }
+        CloseHandle(snap);
+        /* сторож дампит каждый такт тишины — лог растёт, но hang-период
+         * ограничен жизнью процесса; дальше решает оператор            */
+    }
+}
+
 /* ──────────── init / DllMain ──────────── */
 static BOOL tnp_done = FALSE;
 
@@ -796,6 +765,7 @@ static void tnp_init(void)
     os.verify_start = tnp_verify_start;
     os.lock = os_lock;
     os.unlock = os_unlock;
+    os.now_ms = os_now_ms;
     os.log = (tnp_logh != INVALID_HANDLE_VALUE) ? os_log : NULL;
     tnp_core_init(&os, &cfg);
 
@@ -812,13 +782,20 @@ static void tnp_init(void)
         tnp_iat_hook("CreateProcessA", (FARPROC)tnp_CreateProcessA_hook,
                      &tnp_real_CreateProcessA);
     }
+    tnp_build_module_table();            /* для VEH-лога без сисколлов */
     if (tnp_logh != INVALID_HANDLE_VALUE) {
         char msg[128];
         const tnp_stat_t *st = tnp_stats();
-        wsprintfA(msg, "TNP win: init ok, sites=%u\r\n", st->n_sites);
+        wsprintfA(msg, "TNP win: init ok, sites=%u mods=%d\r\n",
+                  st->n_sites, tnp_nmods);
         os_log(&os, msg);
         wsprintfA(msg, "TNP: self=%p\r\n", (void *)tnp_self);
         os_log(&os, msg);
+    }
+    /* HANGWATCH (off: PASS_TNP_NOHANGWATCH=1; период: PASS_TNP_HANGSEC) */
+    if (GetEnvironmentVariableA("PASS_TNP_NOHANGWATCH", NULL, 0) == 0) {
+        HANDLE hw = CreateThread(NULL, 0, tnp_hangwatch, NULL, 0, NULL);
+        if (hw != NULL) CloseHandle(hw);
     }
 }
 

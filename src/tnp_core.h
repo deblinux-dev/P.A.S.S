@@ -42,6 +42,38 @@ enum {
     TNP_F_AESIMC,                   /* 66 0F 38 DB /r                  */
     TNP_F_AESKEYGENASSIST,          /* 66 0F 3A DF /r ib               */
     TNP_F_PCLMULQDQ,                /* 66 0F 3A 44 /r ib               */
+    /* ── SSE4.1/4.2: естественный #UD на Penryn → ловушка → emu.
+     * Витрина CPUID их заявляет (как DR-режим) — покрыть ОБЯЗАТЕЛЬНО,
+     * иначе «missing SSE4.2» превращается в необработанный #UD.     */
+    TNP_F_PTEST,                    /* 66 0F 38 17 /r                  */
+    TNP_F_PCMPEQQ,                  /* 66 0F 38 29 /r                  */
+    TNP_F_PCMPGTQ,                  /* 66 0F 38 37 /r                  */
+    TNP_F_PMULDQ,                   /* 66 0F 38 28 /r                  */
+    TNP_F_PMULLD,                   /* 66 0F 38 40 /r                  */
+    TNP_F_PACKUSDW,                 /* 66 0F 38 2B /r                  */
+    TNP_F_PHMINPOSUW,               /* 66 0F 38 41 /r                  */
+    TNP_F_MOVNTDQA,                 /* 66 0F 38 2A /r                  */
+    TNP_F_PBLENDVB,                 /* 66 0F 38 10 /r (маска XMM0)     */
+    TNP_F_BLENDVPS,                 /* 66 0F 38 14 /r (маска XMM0)     */
+    TNP_F_BLENDVPD,                 /* 66 0F 38 15 /r (маска XMM0)     */
+    TNP_F_ROUNDPS,                  /* 66 0F 3A 08 /r ib               */
+    TNP_F_ROUNDPD,                  /* 66 0F 3A 09 /r ib               */
+    TNP_F_ROUNDSS,                  /* 66 0F 3A 0A /r ib               */
+    TNP_F_ROUNDSD,                  /* 66 0F 3A 0B /r ib               */
+    TNP_F_BLENDPS,                  /* 66 0F 3A 0C /r ib               */
+    TNP_F_BLENDPD,                  /* 66 0F 3A 0D /r ib               */
+    TNP_F_DPPS,                     /* 66 0F 3A 40 /r ib               */
+    TNP_F_DPPD,                     /* 66 0F 3A 41 /r ib               */
+    TNP_F_MPSADBW,                  /* 66 0F 3A 42 /r ib               */
+    TNP_F_INSERTPS,                 /* 66 0F 3A 21 /r ib               */
+    TNP_F_EXTRACTPS,                /* 66 0F 3A 17 /r                  */
+    TNP_F_PEXTRB,                   /* 66 0F 3A 14 /r ib               */
+    TNP_F_PEXTRW,                   /* 66 0F 3A 15 /r ib               */
+    TNP_F_PEXTRD,                   /* 66 0F 3A 16 /r ib               */
+    TNP_F_PEXTRQ,                   /* 66 REX.W 0F 3A 16 /r ib         */
+    TNP_F_PINSRB,                   /* 66 0F 3A 20 /r ib               */
+    TNP_F_PINSRD,                   /* 66 0F 3A 22 /r ib               */
+    TNP_F_PINSRQ,                   /* 66 REX.W 0F 3A 22 /r ib         */
     TNP_F_MAX
 };
 
@@ -88,6 +120,8 @@ typedef struct tnp_os {
     /* замок (многопоточные ловушки) */
     void   (*lock)(struct tnp_os *os);
     void   (*unlock)(struct tnp_os *os);
+    /* монотонные миллисекунды (для HANGWATCH; может быть NULL) */
+    uint64_t (*now_ms)(struct tnp_os *os);
     /* лог готовой строки (может быть NULL) */
     void   (*log)(struct tnp_os *os, const char *msg);
     void   *ctx;
@@ -121,6 +155,11 @@ uint8_t *tnp_rm_addr(const tnp_regs *r, const tnp_insn *d);
 void tnp_cpuid_spoof(uint32_t leaf, uint32_t sub,
                      uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *dd);
 
+/* length-декодер x86-64: длина инструкции от p до конца функции end
+ * (0 = не смог декодировать). Единый для verify_start Windows/.pdata
+ * и Linux/.eh_frame. */
+int tnp_insn_len(const uint8_t *p, const uint8_t *end);
+
 /* eager-скан диапазона [begin,end): найти и зарегистрировать сайты,
  * залатать первые байты на ud2. Возвращает число сайтов. */
 int tnp_scan_range(uint8_t *begin, uint8_t *end);
@@ -147,6 +186,9 @@ const tnp_stat_t *tnp_stats(void);
 
 /* сброс статистики (для тестов) */
 void tnp_reset_stats(void);
+
+/* тик последней ловушки (мс; для сторожа hang-watch) */
+uint64_t tnp_last_trap_tick(void);
 
 /* форма не трогает XMM (lean-путь обработчика без 512Б копии) */
 int tnp_form_is_gpr_only(int form);

@@ -373,6 +373,72 @@ int main(void)
         }
     }
 
+    /* ── SSE4.1/4.2 (B-2044): для витрины CPUID нужен полный эмулятор ── */
+    {
+        uint8_t a[16], b[16];
+        for (int i = 0; i < 16; i++) {
+            a[i] = (uint8_t)(0x10 * i + 3);        /* 03 13 23 33 ... */
+            b[i] = (uint8_t)(0x80 + i * 5);        /* 80 85 8A ...    */
+        }
+        /* знаковые значения для round/blendv */
+        float af[4] = { 2.5f, -3.5f, 1.6f, -0.4f };
+        double ad[2] = { 7.49, -9.5 };
+        memcpy(a, af, 16);
+        memcpy(b, ad, 16);
+        struct { const char *n; const uint8_t *bt; int l; } s4[] = {
+            {"ptest xmm0,xmm1",     B(0x66,0x0F,0x38,0x17,0xC1), 5},
+            {"pcmpeqq xmm0,xmm1",   B(0x66,0x0F,0x38,0x29,0xC1), 5},
+            {"pcmpgtq xmm0,xmm1",   B(0x66,0x0F,0x38,0x37,0xC1), 5},
+            {"pmuldq xmm0,xmm1",    B(0x66,0x0F,0x38,0x28,0xC1), 5},
+            {"pmulld xmm0,xmm1",    B(0x66,0x0F,0x38,0x40,0xC1), 5},
+            {"packusdw xmm0,xmm1",  B(0x66,0x0F,0x38,0x2B,0xC1), 5},
+            {"phminposuw xmm0,xmm1",B(0x66,0x0F,0x38,0x41,0xC1), 5},
+            {"pblendvb xmm0,xmm1",  B(0x66,0x0F,0x38,0x10,0xC1), 5},
+            {"blendvps xmm0,xmm1",  B(0x66,0x0F,0x38,0x14,0xC1), 5},
+            {"blendvpd xmm0,xmm1",  B(0x66,0x0F,0x38,0x15,0xC1), 5},
+            {"roundps $1 xmm0,xmm1",B(0x66,0x0F,0x3A,0x08,0xC1,0x01), 6},
+            {"roundpd $2 xmm0,xmm1",B(0x66,0x0F,0x3A,0x09,0xC1,0x02), 6},
+            {"roundss $1 xmm0,xmm1",B(0x66,0x0F,0x3A,0x0A,0xC1,0x01), 6},
+            {"roundsd $3 xmm0,xmm1",B(0x66,0x0F,0x3A,0x0B,0xC1,0x03), 6},
+            {"blendps $0xA5",       B(0x66,0x0F,0x3A,0x0C,0xC1,0xA5), 6},
+            {"blendpd $0x0A",       B(0x66,0x0F,0x3A,0x0D,0xC1,0x0A), 6},
+            {"dpps $0x7A",          B(0x66,0x0F,0x3A,0x40,0xC1,0x7A), 6},
+            {"dppd $0x7B",          B(0x66,0x0F,0x3A,0x41,0xC1,0x7B), 6},
+            {"mpsadbw $0x44",       B(0x66,0x0F,0x3A,0x42,0xC1,0x44), 6},
+            {"insertps $0x13",      B(0x66,0x0F,0x3A,0x21,0xC1,0x13), 6},
+            {"pextrb eax,xmm0,$5",  B(0x66,0x0F,0x3A,0x14,0xC0,0x05), 6},
+            {"pextrw eax,xmm0,$3",  B(0x66,0x0F,0x3A,0x15,0xC0,0x03), 6},
+            {"pextrd eax,xmm0,$1",  B(0x66,0x0F,0x3A,0x16,0xC0,0x01), 6},
+            {"pextrq rax,xmm0,$1",  B(0x66,0x48,0x0F,0x3A,0x16,0xC0,0x01), 7},
+            {"extractps eax,$2",    B(0x66,0x0F,0x3A,0x17,0xC0,0x02), 6},
+            {"pinsrb xmm0,eax,$5",  B(0x66,0x0F,0x3A,0x20,0xC0,0x05), 6},
+            {"pinsrd xmm0,eax,$1",  B(0x66,0x0F,0x3A,0x22,0xC0,0x01), 6},
+            {"pinsrq xmm0,rax,$1",  B(0x66,0x48,0x0F,0x3A,0x22,0xC0,0x01), 7},
+            {"movntdqa xmm0,[rbx]", B(0x66,0x0F,0x38,0x2A,0x03), 5},
+            {"pextrd [rbx],xmm0,$1",B(0x66,0x0F,0x3A,0x16,0x04,0x23,0x01), 7},
+            {"pinsrb xmm0,[rbx],$3",B(0x66,0x0F,0x3A,0x20,0x04,0x23,0x03), 7},
+        };
+        for (unsigned i = 0; i < sizeof(s4) / sizeof(s4[0]); i++) {
+            kat_case_t c;
+            memset(&c, 0, sizeof(c));
+            c.name = s4[i].n; c.bytes = s4[i].bt; c.len = s4[i].l;
+            c.has_xmm = 1;
+            c.rax_init = 0xA5A5A5A55A5A5A5Aull;
+            c.rdx_init = 0;
+            memcpy(c.xmm_in[0], a, 16);
+            memcpy(c.xmm_in[1], b, 16);
+            if (strstr(s4[i].n, "[rbx]")) {
+                uint8_t m[16];
+                for (int k = 0; k < 16; k++) m[k] = (uint8_t)(0xC0 + k * 3);
+                memcpy(mem1, m, 16);
+                c.rbx = (uint64_t)(uintptr_t)mem1;
+                memcpy(c.mem_in, mem1, 16);
+                c.uses_mem = 1;
+            }
+            kat_check(&c);
+        }
+    }
+
     printf("tnp_kat: PASS=%d FAIL=%d\n", PASS, FAIL);
     return FAIL ? 1 : 0;
 }

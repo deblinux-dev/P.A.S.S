@@ -32,7 +32,7 @@ echo "── tnp_kat: эмулятор TNP-ядра против железа (�
 gcc -O2 $FL -I"$ROOT/src" -c "$HERE/tnp_kat.c" -o kat_main.o &&
 gcc $COREFLAGS -I"$ROOT/src" -c "$ROOT/src/tnp_core.c" -o tnp_core.o &&
 gcc $COREFLAGS -I"$ROOT/src" -c "$ROOT/src/tnp_stub.c" -o tnp_stub.o &&
-gcc kat_main.o tnp_core.o tnp_stub.o -o tnp_kat &&
+gcc kat_main.o tnp_core.o tnp_stub.o -o tnp_kat -lm &&
 ./tnp_kat > kat.out 2>&1
 if grep -q "PASS=.* FAIL=0" kat.out 2>/dev/null; then
     ok "tnp_kat ($(grep -o 'PASS=[0-9]*' kat.out))"
