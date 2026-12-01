@@ -75,12 +75,16 @@ typedef struct {
 
 /* ── ОС-адаптер ── */
 typedef struct tnp_os {
-    /* пул стабов: RWX-память НЕ ДАЛЬШЕ 2 ГБ от near (если возможно) */
-    void  *(*pool_alloc)(struct tnp_os *os, size_t size, uintptr_t near);
+    /* пул стабов: RWX-память НЕ ДАЛЬШЕ 2 ГБ от near_to (если возможно) */
+    void  *(*pool_alloc)(struct tnp_os *os, size_t size, uintptr_t near_to);
     /* участок кода сделать перезаписываемым и обратно (по странице) */
     int    (*code_writable)(struct tnp_os *os, void *addr, size_t len, int on);
     /* сброс I-cache (x86: пусто) */
     void   (*flush_icache)(struct tnp_os *os, void *addr, size_t len);
+    /* проверка границы инструкции (скан): 1 = addr может быть началом
+       инструкции, 0 = ложно-позитивный сайт (байты внутри чужой
+       инструкции/данных), NULL = не проверять */
+    int    (*verify_start)(struct tnp_os *os, uintptr_t addr);
     /* замок (многопоточные ловушки) */
     void   (*lock)(struct tnp_os *os);
     void   (*unlock)(struct tnp_os *os);

@@ -210,6 +210,7 @@ int tnp_decode(const uint8_t *p, uint64_t pc, tnp_insn *d)
 
     if (q == p && op1 == 0xA2) {                /* cpuid (без префиксов) */
         d->form = TNP_F_CPUID; d->len = 2;
+        d->orig[0] = 0x0F; d->orig[1] = 0xA2;
         d->next_ip = pc + 2;
         return 1;
     }
@@ -907,6 +908,7 @@ static void tnp_maybe_patch(tnp_site *s)
 
 int tnp_trap(uintptr_t pc, tnp_regs *regs, uint64_t *next_ip)
 {
+    if (tnp_os.log) tnp_os.log(&tnp_os, "TRAP: enter\n");
     tnp_site *s = tnp_site_lookup(pc);
     if (s == NULL) {
         tnp_insn d;
@@ -920,9 +922,11 @@ int tnp_trap(uintptr_t pc, tnp_regs *regs, uint64_t *next_ip)
         if (s->count >= (uint32_t)tnp_cfg.patch_thresh)
             tnp_maybe_patch(s);
     }
+    if (tnp_os.log) tnp_os.log(&tnp_os, "TRAP: patched\n");
     if (!tnp_emulate_regs(regs, &s->d)) return 0;
     tnp_stat.n_emulated++;
     *next_ip = pc + s->d.len;
+    if (tnp_os.log) tnp_os.log(&tnp_os, "TRAP: emulated\n");
     return 1;
 }
 
@@ -964,6 +968,13 @@ static void tnp_scan_at(uint8_t *p, uint8_t *begin, uint8_t *end, int *nsites)
     if (p > begin && *p == 0x0F && tnp_byte_is_prefix(p[-1])) return;
     if (!tnp_decode(p, (uint64_t)(uintptr_t)p, &d)) return;
     if (!tnp_cfg.eager_all && !tnp_form_mandatory(d.form)) return;
+    if (d.form == TNP_F_CPUID && getenv("PASS_TNP_NOCPUID") != NULL) return;
+    if ((d.form == TNP_F_TZCNT || d.form == TNP_F_LZCNT) &&
+        getenv("PASS_TNP_NOTZCNT") != NULL) return;
+    /* ложно-позитивный сайт (байты внутри чужой инструкции/данных):
+       патч ud2 ломает disp/imm этой инструкции → AV или прыжок в кучу */
+    if (tnp_os.verify_start &&
+        !tnp_os.verify_start(&tnp_os, (uintptr_t)p)) return;
     if (tnp_site_lookup((uintptr_t)p) != NULL) return;
     tnp_site *s = tnp_site_register((uintptr_t)p, &d);
     if (s == NULL) return;

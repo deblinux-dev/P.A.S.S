@@ -295,7 +295,12 @@ int main(int argc, char **argv)
                 "  --debug         полный диагностический вывод клиента\n"
                 "                  (по умолчанию PASS молчит: только вывод\n"
                 "                   самого приложения)\n"
-                "  -mode <режим>   dr (по умолчанию, полная эмуляция через DynamoRIO)\n"                 "                  | tnp — trap-and-patch: код исполняется нативно,\n"                 "                  нетиповые инструкции ловятся и латаются на месте;\n"                 "                  для JIT-тяжёлых приложений (OpenCode, Bun) —\n"                 "                  в разы быстрее DR-режима (экспериментально)\n"\n"  -no-download    не скачивать DynamoRIO автоматически\n"
+                "  -mode <режим>   dr (по умолчанию, полная эмуляция через DynamoRIO)\n"
+                "                  | tnp — trap-and-patch: код исполняется нативно,\n"
+                "                  нетиповые инструкции ловятся и латаются на месте;\n"
+                "                  для JIT-тяжёлых приложений (OpenCode, Bun) —\n"
+                "                  в разы быстрее DR-режима (экспериментально)\n"
+                "  -no-download    не скачивать DynamoRIO автоматически\n"
                 "  -h              эта справка\n\n"
                 "Остальные -ключи передаются клиенту P.A.S.S. без изменений.\n");
             return 0;
@@ -331,8 +336,14 @@ int main(int argc, char **argv)
         memset(&si2, 0, sizeof(si2)); si2.cb = sizeof(si2);
         memset(&pi2, 0, sizeof(pi2));
         if (!CreateProcessA(NULL, appcmd, NULL, NULL, TRUE,
-                            CREATE_SUSPENDED, NULL, NULL, &si2, &pi2))
-            fail("не удалось запустить приложение (TNP)");
+                            CREATE_SUSPENDED, NULL, NULL, &si2, &pi2)) {
+            char dbg[256];
+            _snprintf(dbg, sizeof(dbg) - 1,
+                      "не удалось запустить приложение (TNP), GLE=%lu, cmd=[%s]\n",
+                      GetLastError(), appcmd);
+            dbg[sizeof(dbg) - 1] = 0;
+            fail(dbg);
+        }
         if (!pass_tnp_inject(pi2.hProcess, tnpdll))
             fail("инжект pass_tnp.dll не удался");
         ResumeThread(pi2.hThread);

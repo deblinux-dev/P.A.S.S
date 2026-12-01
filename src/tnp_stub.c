@@ -45,19 +45,19 @@ void tnp_stub_bind_os(const tnp_os_t *os)
     tnp__os = *os;
 }
 
-/* резервирует до max_size байт в пуле не далее 2 ГБ от near */
-static uint8_t *tnp_pool_reserve(uintptr_t near, size_t max_size)
+/* резервирует до max_size байт в пуле не далее 2 ГБ от near_to */
+static uint8_t *tnp_pool_reserve(uintptr_t near_to, size_t max_size)
 {
     tnp_os_t *os = &tnp__os;
     for (tnp_pool *p = tnp_pools; p != NULL; p = p->next) {
         if (p->used + max_size > p->size) continue;
         uintptr_t lo = (uintptr_t)p->base, hi = lo + p->used;
-        uint64_t d1 = (lo > near) ? lo - near : near - lo;
-        uint64_t d2 = (hi > near) ? hi - near : near - hi;
+        uint64_t d1 = (lo > near_to) ? lo - near_to : near_to - lo;
+        uint64_t d2 = (hi > near_to) ? hi - near_to : near_to - hi;
         if (d1 < 0x7F000000ull && d2 < 0x7F000000ull)
             return p->base + p->used;
     }
-    void *b = os->pool_alloc(os, TNP_POOL_SIZE, near);
+    void *b = os->pool_alloc(os, TNP_POOL_SIZE, near_to);
     if (b == NULL) return NULL;
     tnp_pool *p = (tnp_pool *)malloc(sizeof(tnp_pool));
     if (p == NULL) return NULL;
@@ -66,9 +66,9 @@ static uint8_t *tnp_pool_reserve(uintptr_t near, size_t max_size)
     return p->base;
 }
 
-void *tnp_pool_alloc_for(uintptr_t near, size_t size)
+void *tnp_pool_alloc_for(uintptr_t near_to, size_t size)
 {
-    uint8_t *r = tnp_pool_reserve(near, size);
+    uint8_t *r = tnp_pool_reserve(near_to, size);
     if (r == NULL) return NULL;
     /* коммит сразу: используется только дескрипторами */
     for (tnp_pool *p = tnp_pools; p; p = p->next)

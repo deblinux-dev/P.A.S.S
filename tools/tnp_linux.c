@@ -40,20 +40,20 @@ static void os_log(tnp_os_t *os, const char *msg)
     if (g_log) { fputs(msg, g_log); fflush(g_log); }
 }
 
-/* ── пулы стабов: RWX рядом с near ── */
-static void *os_pool_alloc(tnp_os_t *os, size_t size, uintptr_t near)
+/* ── пулы стабов: RWX рядом с near_to ── */
+static void *os_pool_alloc(tnp_os_t *os, size_t size, uintptr_t near_to)
 {
     (void)os;
     static const uintptr_t hints[] = { 0, 64ull << 20, -(64ull << 20),
                                        1ull << 30, -(1ull << 30),
                                        (2ull << 30), -(2ull << 30) };
     for (unsigned i = 0; i < sizeof(hints) / sizeof(hints[0]); i++) {
-        uintptr_t hint = (near + hints[i]) & ~0xFFFull;
+        uintptr_t hint = (near_to + hints[i]) & ~0xFFFull;
         void *p = mmap((void *)hint, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) continue;
         uintptr_t a = (uintptr_t)p;
-        uint64_t d = (a > near) ? a - near : near - a;
+        uint64_t d = (a > near_to) ? a - near_to : near_to - a;
         if (d < 0x7F000000ull) return p;
         if (i + 1 == sizeof(hints) / sizeof(hints[0])) return p; /* хоть где */
         munmap(p, size);
