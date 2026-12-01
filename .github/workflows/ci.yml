@@ -203,6 +203,7 @@ jobs:
         shell: bash
         run: |
           cp build/Release/pass_client.dll .
+          cp build/Release/pass_tnp.dll .
           run_smoke() {
             timeout 100 dynamorio/bin64/drrun.exe -c pass_client.dll -target core2 -- selftest.exe > smoke.log 2>&1
           }
