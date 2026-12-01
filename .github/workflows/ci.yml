@@ -158,12 +158,14 @@ jobs:
           rm -f dr.zip
           mv "DynamoRIO-Windows-${DR_VERSION}" dynamorio
 
-      - name: Build pass_client.dll (MSVC)
+      - name: Build pass_client.dll + pass_tnp.dll (MSVC)
         shell: bash
         run: |
           cmake -S . -B build -DDynamoRIO_DIR="$(pwd -W)/dynamorio/cmake"
           cmake --build build --config Release
           ls -l build/Release/pass_client.dll
+          cmake --build build --config Release --target pass_tnp
+          ls -l build/Release/pass_tnp.dll
 
       - name: Guard — клиент без инструкций вне SSE2-базовой линии
         # раунд #114: MSVC НЕ блокирует intrinsic-и флагами — __popcnt64
@@ -263,7 +265,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p pkg/docs
-          cp pass.exe pass_client.dll README.md LICENSE pkg/
+          cp pass.exe pass_client.dll pass_tnp.dll README.md LICENSE pkg/
           cp docs/ARCHITECTURE.md docs/COVERAGE.md docs/WINDOWS.md pkg/docs/
           powershell -NoProfile -Command "Compress-Archive -Path pkg\\* -DestinationPath PASS-win-x64.zip -Force"
           ls -l PASS-win-x64.zip
@@ -275,6 +277,20 @@ jobs:
           DYNAMORIO_HOME="$PWD/dynamorio" timeout 120 pkg/pass.exe -target core2 -- selftest.exe > launcher.log 2>&1 \
             || { echo "── launcher.log ──"; cat launcher.log; }
           echo "pass.exe: запуск выполнен (код возврата не фатален для CI)"
+
+      - name: Smoke — TNP pass_tnp.dll — cmd.exe под -mode tnp
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          cp build/Release/pass_tnp.dll pkg/
+          cd pkg
+          timeout 120 ./pass.exe -mode tnp -- cmd.exe /c echo TNP-SMOKE-OK > tnp_smoke.log 2>&1 || true
+          cat tnp_smoke.log || true
+          if grep -q "TNP-SMOKE-OK" tnp_smoke.log; then
+            echo "pass_tnp.dll: -mode tnp работает (cmd.exe exit-путь)"
+          else
+            echo "::warning::TNP smoke не увидел вывода cmd.exe (см. tnp_smoke.log) — не фатально"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
