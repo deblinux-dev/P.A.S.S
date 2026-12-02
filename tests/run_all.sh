@@ -22,7 +22,9 @@ ok()   { echo "  [OK]   $1"; PASS=$((PASS+1)); }
 bad()  { echo "  [FAIL] $1"; FAIL=$((FAIL+1)); }
 
 echo "── сборка asm-тестов"
-for s in "$HERE"/*.S; do
+# только t_*.S — это самостоятельные тесты; вспомогательные .S
+# (жгуты вроде stub_call.S для stub_validate) линкуются своим тестом
+for s in "$HERE"/t_*.S; do
     t="$(basename "$s" .S)"
     as "$s" -o "$t.o" && ld "$t.o" -o "$t" || { bad "сборка $t"; continue; }
 done
