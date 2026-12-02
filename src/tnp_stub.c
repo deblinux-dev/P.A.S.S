@@ -274,7 +274,12 @@ static void emit_pop(wr_t *w, int r_)
 /* mov r, imm32 (C7 /0 id); size 8 → sign-extend (значения малы) */
 static void emit_mov_imm(wr_t *w, int r_, int size, uint32_t v)
 {
-    uint8_t r = rex(size == 8, r_ >= 8, 0, 0);
+    /* C7 /0 «mov r/m, imm32»: приёмник — RM-поле ModRM → расширяется
+     * REX.B (а не REX.R: reg-поле у C7 /0 — расширение опкода, оно
+ * равно 0 и REX.R игнорируется). Баг B-2046: для dst=r8..r15 стаб
+     * писал в rax/rdi/... (rm&7) вместо dst — tzcnt %r11d,%r15d клал
+     * 0x20 (ширину) в EDI → SIGSEGV opencode на mov 0x20(%rdi).   */
+    uint8_t r = rex(size == 8, 0, 0, r_ >= 8);
     if (r) e8(w, r);
     e8(w, 0xC7);
     e8(w, (uint8_t)(0xC0 + (r_ & 7)));

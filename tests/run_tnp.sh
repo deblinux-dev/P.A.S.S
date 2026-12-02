@@ -40,6 +40,20 @@ else
     bad "tnp_kat"; cat kat.out 2>/dev/null | head -20
 fi
 
+echo "── stub_validate: нативные стабы — полная матрица регистров (B-2046)"
+# регрессия emit_mov_imm REX.B: tzcnt/lzcnt/popcnt с dst=r8..r15 писали
+# результат в rax/rdi/.. (rm&7) вместо dst — opencode SIGSEGV rdi=0x20
+gcc -O2 -no-pie $FL -I"$ROOT/src" -c "$HERE/stub_validate.c" -o sv_main.o &&
+gcc $COREFLAGS -I"$ROOT/src" -c "$ROOT/src/tnp_core.c" -o sv_core.o &&
+gcc $COREFLAGS -I"$ROOT/src" -c "$ROOT/src/tnp_stub.c" -o sv_stub.o &&
+gcc -no-pie sv_main.o "$HERE/stub_call.S" sv_core.o sv_stub.o -o stub_validate -lm -lpthread &&
+./stub_validate > sv.out 2>&1
+if grep -q "FAIL=0 — стабы корректны" sv.out 2>/dev/null; then
+    ok "stub_validate ($(grep -o 'тестов=[0-9]*' sv.out), побитно + флаги + сохранность 16 GPR)"
+else
+    bad "stub_validate"; head -20 sv.out
+fi
+
 echo "── tnp_e2e: native vs TNP-риг"
 gcc -O2 $FL -o tnp_e2e "$HERE/tnp_e2e.c" || { bad "сборка tnp_e2e"; exit 2; }
 ./tnp_e2e native > e_native.txt 2>&1
