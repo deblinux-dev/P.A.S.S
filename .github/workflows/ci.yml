@@ -271,6 +271,28 @@ jobs:
           powershell -NoProfile -Command "Compress-Archive -Path pkg\\* -DestinationPath PASS-win-x64.zip -Force"
           ls -l PASS-win-x64.zip
 
+      - name: Smoke — содержимое пакета (3 файла ОБЯЗАТЕЛЬНЫ, жёстко)
+        # B-2045 п.4: релиз v0.2.9 не содержал pass_tnp.dll (CI-фикс
+        # упаковки b0412d3 пошёл ПОСЛЕ тега) — smoke «cmd.exe» этого
+        # не заметил, т.к. -mode tnp при отсутствии DLL фейлится
+        # мягко. Теперь: распаковка артефакта КАК ЮЗЕР + жёсткая
+        # проверка наличия и непустоты всех трёх файлов.
+        shell: bash
+        run: |
+          rm -rf relcheck && mkdir relcheck
+          powershell -NoProfile -Command "Expand-Archive -Path PASS-win-x64.zip -DestinationPath relcheck -Force"
+          ok=1
+          for f in pass.exe pass_client.dll pass_tnp.dll; do
+            if [ -s "relcheck/$f" ]; then
+              echo "OK: $f присутствует ($(stat -c%s "relcheck/$f") байт)"
+            else
+              echo "::error::$f ОТСУТСТВУЕТ или пуст в PASS-win-x64.zip — релиз сломан"
+              ok=0
+            fi
+          done
+          ls -l relcheck/
+          [ "$ok" = 1 ]
+
       - name: Smoke — launcher pass.exe (DYNAMORIO_HOME)
         shell: bash
         timeout-minutes: 3
@@ -279,18 +301,17 @@ jobs:
             || { echo "── launcher.log ──"; cat launcher.log; }
           echo "pass.exe: запуск выполнен (код возврата не фатален для CI)"
 
-      - name: Smoke — TNP pass_tnp.dll — cmd.exe под -mode tnp
+      - name: Smoke — TNP pass_tnp.dll — cmd.exe под -mode tnp (из распакованного пакета)
         shell: bash
         timeout-minutes: 3
         run: |
-          cp build/Release/pass_tnp.dll pkg/
-          cd pkg
+          cd relcheck
           timeout 120 ./pass.exe -mode tnp -- cmd.exe /c echo TNP-SMOKE-OK > tnp_smoke.log 2>&1 || true
           cat tnp_smoke.log || true
           if grep -q "TNP-SMOKE-OK" tnp_smoke.log; then
-            echo "pass_tnp.dll: -mode tnp работает (cmd.exe exit-путь)"
+            echo "pass_tnp.dll: -mode tnp работает (cmd.exe exit-путь, пакетная раскладка)"
           else
-            echo "::warning::TNP smoke не увидел вывода cmd.exe (см. tnp_smoke.log) — не фатально"
+            echo "::warning::TNP smoke не увидел вывода cmd.exe (см. tnp_smoke.log) — не фатально на server-раннерах"
           fi
 
       - uses: actions/upload-artifact@v4
