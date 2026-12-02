@@ -218,6 +218,35 @@ static const char *tnp_mod_of(uintptr_t addr, DWORD *off)
     return "?";
 }
 
+/* ── диагностика #BP (B-2044: opencode 0x80000003 на запатченном
+ * сайте — VEH выходил ДО лога depth, т.е. pc=Rip-1 не совпал или
+ * *(pc)!=0xCC). Логируем полную фактуру: точный Rip, ExceptionAddress,
+ * их расхождение и байты памяти [Rip-3 .. Rip+9] на момент ловушки
+ * (покрывает [pc-2..pc+8] при стандартной семантике Rip=pc+1).   */
+static void tnp_log_bp(CONTEXT *c, EXCEPTION_RECORD *er)
+{
+    if (tnp_logh == INVALID_HANDLE_VALUE) return;
+    char msg[288];
+    uintptr_t rip = (uintptr_t)c->Rip;
+    int n = _snprintf(msg, sizeof(msg) - 1,
+                      "BP-FACT: Rip=%p ExcAddr=%p delta=%ld bytes[%p..]:",
+                      (void *)rip, er->ExceptionAddress,
+                      (long)(rip - (uintptr_t)er->ExceptionAddress),
+                      (void *)(rip - 3));
+    if (n < 0) return;
+    for (int i = -3; i <= 9 && n < (int)sizeof(msg) - 8; i++) {
+        uint8_t b = 0;
+        __try { b = *(volatile uint8_t *)(uintptr_t)(rip + i); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { break; }
+        int k = _snprintf(msg + n, sizeof(msg) - n - 1, " %02X", b);
+        if (k < 0) break;
+        n += k;
+    }
+    if (n >= (int)sizeof(msg) - 3) n = (int)sizeof(msg) - 3;
+    msg[n] = '\r'; msg[n + 1] = '\n'; msg[n + 2] = 0;
+    os_log(NULL, msg);
+}
+
 static LONG NTAPI tnp_veh(PEXCEPTION_POINTERS ep)
 {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
@@ -245,6 +274,9 @@ static LONG NTAPI tnp_veh(PEXCEPTION_POINTERS ep)
                   (void *)ra);
         msg[sizeof(msg) - 1] = 0;
         os_log(NULL, msg);
+        /* B-2044: при #BP — полная фактура для разбора семантики Rip */
+        if (er->ExceptionCode == EXCEPTION_BREAKPOINT)
+            tnp_log_bp(c, er);
         /* цепочка вызовов: первые 8 qword стека, резолв в mod+off */
         if (c->Rsp) {
             char st[256];
@@ -268,14 +300,18 @@ static LONG NTAPI tnp_veh(PEXCEPTION_POINTERS ep)
 
     if (er->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
         pc = (uintptr_t)c->Rip;               /* fault: RIP = pc   */
-    else if (er->ExceptionCode == EXCEPTION_BREAKPOINT)
-        pc = (uintptr_t)c->Rip - 1;           /* trap: RIP = pc+1  */
+    else if (er->ExceptionCode == EXCEPTION_BREAKPOINT) {
+        /* trap: стандартно Rip = pc+1, НО доставка без отладчика
+         * (повторный вход после CONTINUE_EXECUTION, вход через CD 03,
+         * чужой SEH) даёт расхождения — фактура B-2044. Разбор
+         * кандидатов (Rip-1 / Rip / гонка E9-перехода) — в ядре.  */
+        pc = 0;
+        __try { pc = tnp_bp_site((uintptr_t)c->Rip); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { pc = 0; }
+        if (pc == 0)
+            return EXCEPTION_CONTINUE_SEARCH;  /* чужой брейкпоинт */
+    }
     else
-        return EXCEPTION_CONTINUE_SEARCH;
-
-    /* наш int3? (мог быть и чужой брейкпоинт) */
-    if (er->ExceptionCode == EXCEPTION_BREAKPOINT &&
-        (*(volatile uint8_t *)pc) != 0xCC)
         return EXCEPTION_CONTINUE_SEARCH;
 
     if (tnp_logh != INVALID_HANDLE_VALUE) {

@@ -177,6 +177,12 @@ const uint32_t *tnp_crc32c_table(void);
  *   0 = не наше (передать дальше)                                 */
 int tnp_trap(uintptr_t pc, tnp_regs *regs, uint64_t *next_ip);
 
+/* Разбор #BP (int3): вернуть pc НАШЕГО сайта для данного Rip либо 0.
+ * Единая логика для обеих оболочек: кандидат Rip-1 (байт CC или
+ * JMP-гонка перехода) и кандидат Rip (экзотика доставки, байт CC
+ * и Rip-1 ≠ CC). Вызывается ДО tnp_trap.                        */
+uintptr_t tnp_bp_site(uintptr_t rip);
+
 /* статистика */
 typedef struct {
     uint32_t n_sites, n_traps, n_emulated, n_patched_jmp, n_patched_int3;

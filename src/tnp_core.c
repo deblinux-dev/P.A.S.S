@@ -1612,6 +1612,16 @@ int tnp_form_is_gpr_only(int form)
         return 0;
     }
 }
+/* int3-латки: ВЫКЛЮЧЕНЫ по умолчанию (B-2046; см. tnp_maybe_patch).
+ * opt-in для диагностики: PASS_TNP_INT3=1 */
+static int tnp_int3_mode = -1;            /* -1 = env ещё не читан */
+static int tnp_int3_enabled(void)
+{
+    if (tnp_int3_mode < 0)
+        tnp_int3_mode = (getenv("PASS_TNP_INT3") != NULL);
+    return tnp_int3_mode;
+}
+
 static void tnp_maybe_patch(tnp_site *s)
 {
     if (s->patch_kind == TNP_PK_JMP || s->patch_kind == TNP_PK_INT3) return;
@@ -1619,7 +1629,49 @@ static void tnp_maybe_patch(tnp_site *s)
     if (tnp_emit_stub(s)) {
         if (tnp_write_jmp_patch(s)) { tnp_stat.n_patched_jmp++; return; }
     }
-    if (tnp_write_int3_patch(s)) tnp_stat.n_patched_int3++;
+    /* len<5: E9 rel32 не влезает — сайт ОСТАЁТСЯ на ud2-ловушке
+     * (eager-патч) или на естественном #UD (динамическая регистрация).
+     * Стоимость идентична int3-ловушке (~мкс на VEH/signal), а класс
+     * отказов «0x80000003 на запатченном сайте» (opencode B-2044:
+     * выход VEH по проверке *(pc)!=0xCC) — снят целиком.
+     * int3-латка — opt-in: PASS_TNP_INT3=1 (диагностика/эксперимент). */
+    if (tnp_int3_enabled() && tnp_write_int3_patch(s)) tnp_stat.n_patched_int3++;
+}
+
+/* ── разбор #BP (int3): какой pc нашего сайта поймали ──
+ *
+ * Семантика Rip для int3 на x64: ЛОВУШКА, Rip = pc+1 — но доставка
+ * без отладчика в ряде контекстов даёт расхождения (повторный вход
+ * после CONTINUE_EXECUTION, вход через 2-байтовый CD 03, чужой SEH).
+ * Фактура B-2044: opencode дважды 0x80000003 на ЗАПАТЧЕННОМ сайте,
+ * VEH вышел ДО лога depth — значит pc=Rip-1 не прошёл проверку байта.
+ *
+ * Порядок кандидатов:
+ *   1) cand = Rip-1 (стандарт) — принимаем, если сайт в таблице И
+ *      (байт CC — int3-латка/переходное CC протокола E9,
+ *       ИЛИ patch_kind==JMP — гонка: поток поймал переходное CC,
+ *           а латка уже дописана до E9; эмуляция по таблице даёт
+ *           тот же результат, что и прыжок в стаб);
+ *   2) cand = Rip (экзотика доставки) — только если байт по Rip = CC
+ *      и байт ПЕРЕД ним (Rip-1) ≠ CC — иначе это чужой int3,
+ *      исполнявшийся прямо перед нашим сайтом (стандартная
+ *      семантика Rip=pc+1), и его нельзя глотать.
+ *
+ * 0 = не наш сайт (передать исключение дальше).               */
+uintptr_t tnp_bp_site(uintptr_t rip)
+{
+    tnp_site *s = tnp_site_lookup(rip - 1);
+    if (s != NULL) {
+        volatile uint8_t *b = (volatile uint8_t *)(rip - 1);
+        if (*b == 0xCC || s->patch_kind == TNP_PK_JMP) return rip - 1;
+    }
+    s = tnp_site_lookup(rip);
+    if (s != NULL) {
+        volatile uint8_t *b  = (volatile uint8_t *)rip;
+        volatile uint8_t *b1 = (volatile uint8_t *)(rip - 1);
+        if (*b == 0xCC && *b1 != 0xCC) return rip;
+    }
+    return 0;
 }
 
 int tnp_trap(uintptr_t pc, tnp_regs *regs, uint64_t *next_ip)

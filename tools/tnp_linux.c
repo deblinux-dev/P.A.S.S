@@ -348,9 +348,20 @@ static void tnp_handler_trap(int sig, siginfo_t *si, void *uc_)
 {
     ucontext_t *u = (ucontext_t *)uc_;
     uintptr_t rip = (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
-    /* int3 — trap-исключение: RIP уже ЗА инструкцией */
-    uintptr_t pc = rip - 1;
-    if (((uint8_t *)pc)[0] != 0xCC) {   /* не наш патч */
+    /* int3 — trap-исключение: RIP уже ЗА инструкцией. Семантика
+     * доставки гуляет (повторный вход, CD 03, чужой SA_SIGINFO) —
+     * разбор кандидатов (Rip-1 / Rip / гонка E9) в ядре (B-2044). */
+    uintptr_t pc = tnp_bp_site(rip);
+    if (g_log) {   /* фактура для разбора, симметрично BP-FACT Windows */
+        char bytes[13 * 3 + 1];
+        int o = 0;
+        for (int i = -3; i <= 9; i++)
+            o += snprintf(bytes + o, sizeof(bytes) - o, "%02x ",
+                          ((uint8_t *)(rip + i))[0]);
+        fprintf(g_log, "BP-FACT: Rip=%p bytes[%p..]: %s\r\n",
+                (void *)rip, (void *)(rip - 3), bytes);
+    }
+    if (pc == 0) {   /* не наш патч */
         if (g_have_app_trap) chain_app(&g_app_trap, sig, si, uc_);
         else { signal(sig, SIG_DFL); raise(sig); }
         return;
