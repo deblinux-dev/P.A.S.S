@@ -103,6 +103,37 @@ const uint32_t *tnp_crc32c_table(void) { return tnp_crc32c_tbl; }
                            (1u << 22) | (1u << 23) | (1u << 25))
 #define TNP_EXT_EDX_CLR   (((1u << 12) - 1u) << 16)   /* EDX 16..27 */
 
+/* ── переключаемые варианты спуф-профиля (диагностика bun 1.4.x
+ * condvar-детлока, B-2045 п.2; прогонять на целевой машине):
+ *   PASS_TNP_LZCNT_LEAF=0  не выставлять LZCNT в leaf 0x80000001
+ *                          ECX бит5 (по умолчанию ВЫСТАВЛЕН — как
+ *                          DR-режим; гипотеза (а): противоречие
+ *                          «есть SSE4.2, нет LZCNT» для Zig-детектора)
+ *   PASS_TNP_LEAF7=raw     не занулять leaf 7.0 EBX/ECX/EDX (по
+ *                          умолчанию НУЛИ — Penryn листа 7 не имеет;
+ *                          тест: полностью нулевой leaf7 уже дефолт,
+ *                          raw — контрольное поведение хоста)
+ *   PASS_TNP_LEAFD=raw     не занулять leaf 0xD (по умолчанию НУЛИ —
+ *                          XSAVE скрыт за отсутствием бита в leaf1)   */
+static int tnp_spoof_mode = -1;   /* -1 = env не читан; биты:
+                                     1 = LZCNT_LEAF выкл, 2 = LEAF7 raw,
+                                     4 = LEAFD raw */
+static int tnp_spoof_flags(void)
+{
+    if (tnp_spoof_mode < 0) {
+        int m = 0;
+        const char *e;
+        if ((e = getenv("PASS_TNP_LZCNT_LEAF")) != NULL && atoi(e) == 0)
+            m |= 1;
+        if ((e = getenv("PASS_TNP_LEAF7")) != NULL && strcmp(e, "raw") == 0)
+            m |= 2;
+        if ((e = getenv("PASS_TNP_LEAFD")) != NULL && strcmp(e, "raw") == 0)
+            m |= 4;
+        tnp_spoof_mode = m;
+    }
+    return tnp_spoof_mode;
+}
+
 static void tnp_raw_cpuid(uint32_t leaf, uint32_t sub, uint32_t r[4])
 {
 #if defined(_MSC_VER)
@@ -118,16 +149,21 @@ void tnp_cpuid_spoof(uint32_t leaf, uint32_t sub,
                      uint32_t *pa, uint32_t *pb, uint32_t *pc, uint32_t *pd)
 {
     uint32_t r[4];
+    int sf = tnp_spoof_flags();
     tnp_raw_cpuid(leaf, sub, r);
     if (leaf == 1) {
         r[2] = (uint32_t)((r[2] & TNP_L1_ECX_KEEP) | TNP_L1_ECX_EMU);
     } else if (leaf == 7 && sub == 0) {
-        r[1] = 0; r[2] = 0; r[3] = 0;
+        if (!(sf & 2)) { r[1] = 0; r[2] = 0; r[3] = 0; }
     } else if (leaf == 0x80000001u) {
-        r[2] |= (1u << 5);                        /* LZCNT on */
+        /* LZCNT_LEAF=0 → бит СБРОШЕН (даже если хост имеет LZCNT:
+           чистый эксперимент гипотезы (а) на любом риге);
+           дефолт → УСТАНОВЛЕН (модель DR-режима)                    */
+        if (sf & 1) r[2] &= ~(1u << 5);
+        else        r[2] |= (1u << 5);
         r[3] &= ~TNP_EXT_EDX_CLR;
     } else if (leaf == 0xD) {
-        r[0] = 0; r[1] = 0; r[2] = 0; r[3] = 0;
+        if (!(sf & 4)) { r[0] = 0; r[1] = 0; r[2] = 0; r[3] = 0; }
     }
     *pa = r[0]; *pb = r[1]; *pc = r[2]; *pd = r[3];
 }

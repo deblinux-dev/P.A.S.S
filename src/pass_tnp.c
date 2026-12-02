@@ -174,6 +174,10 @@ static void regs_to_ctx(tnp_regs *r, CONTEXT *c, int with_xmm)
 /* ──────────── VEH ──────────── */
 static HINSTANCE tnp_self = NULL;    /* база pass_tnp.dll (для скана) */
 
+/* поток-маркер «идёт дамп HANGWATCH» (объявлен до VEH; см. секцию
+ * HANGWATCH ниже): AV из чтений цели логируется короткой строкой   */
+static __declspec(thread) volatile LONG tnp_hw_busy;
+
 /* ── предвычисленная таблица модулей ──
  * VEH не должен звать функции с loader/heap-lock'ами (CreateToolhelp-
  * 32Snapshot) — исключение может прийти из кода под локом. Таблица
@@ -254,6 +258,20 @@ static LONG NTAPI tnp_veh(PEXCEPTION_POINTERS ep)
     uintptr_t pc;
 
     if (tnp_logh != INVALID_HANDLE_VALUE) {
+        /* B-2046 п.3: AV из чтений HANGWATCH — короткая строка в
+         * [HANGW]-формате (не VEH-ANY-дамп), обработка — локальным
+         * __except в tnp_read_qword (продолжить поиск)             */
+        if (er->ExceptionCode == 0xC0000005 && tnp_hw_busy) {
+            char m2[112];
+            _snprintf(m2, sizeof(m2) - 1,
+                      "[HANGW] AV чтения памяти цели: addr=%p — скип страницы\r\n",
+                      (er->NumberParameters >= 2)
+                          ? (void *)(uintptr_t)er->ExceptionInformation[1]
+                          : NULL);
+            m2[sizeof(m2) - 1] = 0;
+            os_log(NULL, m2);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         DWORD pcoff = 0;
         const char *pcm = tnp_mod_of((uintptr_t)er->ExceptionAddress, &pcoff);
         char msg[160];
@@ -648,7 +666,17 @@ static void tnp_inject(HANDLE hproc)
  * стеки сами: раз в секунду сторож проверяет тик последней ловушки;
  * тишина дольше PASS_TNP_HANGSEC секунд → для каждого потока:
  * SuspendThread → GetThreadContext → pc + скан стека (64 КБ) на адреса
- * модулей → в лог как [HANGW]. PASS_TNP_NOHANGWATCH=1 — выключить.   */
+ * модулей → в лог как [HANGW]. PASS_TNP_NOHANGWATCH=1 — выключить.
+ *
+ * B-2046 п.3: собственный шум убран:
+ *  - чтение чужой памяти — постранично, только COMMITTED-страницы
+ *    (VirtualQuery, кеш последней страницы), при отказе — СКИП страницы
+ *    (не break: над guard-строкой стека лежат валидные кадры);
+ *  - AV из HANGWATCH не мусорит VEH-ANY: поток-маркер tnp_hw_busy,
+ *    VEH пишет короткую [HANGW]-строку вместо полного дампа;
+ *  - в дампе потока — и RAX (номер активного syscall в момент wait:
+ *    в ntdll-заглушках номер лежит в RAX; сверка с таблицей Zw* по
+ *    RVA — метод в TNP-REPORT).                                   */
 static void tnp_hangwatch_log(const char *fmt, ...)
 {
     if (tnp_logh == INVALID_HANDLE_VALUE) return;
@@ -667,9 +695,22 @@ static void tnp_hangwatch_log(const char *fmt, ...)
     LeaveCriticalSection(&tnp_lock);
 }
 
-/* адрес читаемого qword (без AV — __try) */
-static int tnp_read_qword(uintptr_t a, uint64_t *out)
+/* страница валидна для чтения? (COMMITTED; кешируем последнюю) */
+static int tnp_page_readable(uintptr_t page, uintptr_t *cached)
 {
+    if (page == *cached) return 1;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery((LPCVOID)page, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+        (mbi.State & MEM_COMMIT) != 0 &&
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0)
+        { *cached = page; return 1; }
+    return 0;
+}
+
+/* адрес читаемого qword: постранично, VirtualQuery + __try-страховка */
+static int tnp_read_qword(uintptr_t a, uint64_t *out, uintptr_t *cached)
+{
+    if (!tnp_page_readable(a & ~(uintptr_t)0xFFF, cached)) return 0;
     __try { *out = *(volatile uint64_t *)a; return 1; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
@@ -686,20 +727,29 @@ static void tnp_dump_thread(DWORD tid, HANDLE th)
     }
     DWORD pcoff = 0;
     const char *pcmod = tnp_mod_of((uintptr_t)c.Rip, &pcoff);
-    tnp_hangwatch_log("[HANGW] tid=%lu pc=%s+0x%lx rsp=%p\r\n",
+    /* RAX: в ntdll-заглушке syscall-номер ждёт в RAX — имя ожидающего
+     * syscall без отладчика (сверка с таблицей Zw* по RVA)           */
+    tnp_hangwatch_log("[HANGW] tid=%lu pc=%s+0x%lx rax=%I64x rsp=%p\r\n",
                       (unsigned long)tid, pcmod, (unsigned long)pcoff,
+                      (unsigned long long)c.Rax,
                       (void *)(uintptr_t)c.Rsp);
     if (!c.Rsp) return;
-    /* скан стека: адреса модулей = вероятные фреймы вызова */
+    /* скан стека: адреса модулей = вероятные фреймы вызова;
+       отказ чтения → СКИП страницы (выше guard-строки — валидные)   */
+    tnp_hw_busy = 1;                     /* AV отсюда — не в VEH-ANY */
     char line[512];
     int n = _snprintf(line, sizeof(line) - 1, "[HANGW] tid=%lu stack:",
                       (unsigned long)tid);
     int shown = 0;
+    uintptr_t cached_page = 0;
     for (uintptr_t q = (uintptr_t)c.Rsp & ~(uintptr_t)7;
          q + 8 <= (uintptr_t)c.Rsp + 0x10000 && n < (int)sizeof(line) - 40;
          q += 8) {
         uint64_t v;
-        if (!tnp_read_qword(q, &v)) break;
+        if (!tnp_read_qword(q, &v, &cached_page)) {
+            q |= 0xFFF;                  /* перескок на след. страницу */
+            continue;
+        }
         DWORD o2 = 0;
         const char *m = tnp_mod_of((uintptr_t)v, &o2);
         if (m[0] != '?') {
@@ -710,6 +760,7 @@ static void tnp_dump_thread(DWORD tid, HANDLE th)
             if (++shown >= 24) break;
         }
     }
+    tnp_hw_busy = 0;
     if (n > 0 && shown > 0) {
         line[n] = 0;
         tnp_hangwatch_log("%s\r\n", line);
