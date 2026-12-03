@@ -101,7 +101,7 @@ const uint32_t *tnp_crc32c_table(void) { return tnp_crc32c_tbl; }
 #define TNP_L1_ECX_KEEP   0x0000E3FDull
 #define TNP_L1_ECX_EMU    ((1u << 1) | (1u << 19) | (1u << 20) | \
                            (1u << 22) | (1u << 23) | (1u << 25))
-#define TNP_EXT_EDX_CLR   (((1u << 12) - 1u) << 16)   /* EDX 16..27 */
+#define TNP_EXT_EDX_CLR   (((1u << 16) - 1u) << 16)   /* EDX 16..31 (= DR emu_cpuid) */
 
 /* ── переключаемые варианты спуф-профиля (диагностика bun 1.4.x
  * condvar-детлока, B-2045 п.2; прогонять на целевой машине):
@@ -161,6 +161,12 @@ void tnp_cpuid_spoof(uint32_t leaf, uint32_t sub,
            дефолт → УСТАНОВЛЕН (модель DR-режима)                    */
         if (sf & 1) r[2] &= ~(1u << 5);
         else        r[2] |= (1u << 5);
+        /* EDX 16..31 ГАСИМ — БИТ-В-БИТ как emu_cpuid DR-режима (его
+           маска (1u<<16)-1)<<16 фактически чистит 16..31, включая LM).
+           КЛЮЧЕВОЕ наблюдение B-2050 (tnp_cpuid_diff на целевой машине):
+           TNP с LM=1 (бит29 честного хоста) → bun 1.4.x SRW-детлок;
+           DR с LM=0 → работает. bun/Zig с LM в витрине уходит в путь
+           аллокации с самоблокировкой. НЕ выставлять LM!            */
         r[3] &= ~TNP_EXT_EDX_CLR;
     } else if (leaf == 0xD) {
         if (!(sf & 4)) { r[0] = 0; r[1] = 0; r[2] = 0; r[3] = 0; }

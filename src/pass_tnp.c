@@ -733,6 +733,21 @@ static void tnp_dump_thread(DWORD tid, HANDLE th)
                       (unsigned long)tid, pcmod, (unsigned long)pcoff,
                       (unsigned long long)c.Rax,
                       (void *)(uintptr_t)c.Rsp);
+    /* фьюкс/лок-аргументы: WaitOnAddress(RCX=addr,RDX=&cmp,R8=size,R9=to),
+       SRW(RCX=PSRWLOCK): дамп памяти по RCX и RDX (значение слова лока) */
+    tnp_hw_busy = 1;
+    {
+        uint64_t v1 = 0, v2 = 0;
+        uintptr_t cp = 0;
+        int r1 = tnp_read_qword((uintptr_t)c.Rcx, &v1, &cp);
+        int r2 = tnp_read_qword((uintptr_t)c.Rdx, &v2, &cp);
+        tnp_hangwatch_log("[HANGW] tid=%lu rcx=%I64x [rcx]=%I64x rdx=%I64x [rdx]=%I64x r8=%I64x\r\n",
+                          (unsigned long)tid,
+                          (unsigned long long)c.Rcx, r1 ? v1 : 0,
+                          (unsigned long long)c.Rdx, r2 ? v2 : 0,
+                          (unsigned long long)c.R8);
+    }
+    tnp_hw_busy = 0;
     if (!c.Rsp) return;
     /* скан стека: адреса модулей = вероятные фреймы вызова;
        отказ чтения → СКИП страницы (выше guard-строки — валидные)   */
@@ -792,6 +807,28 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
         tnp_hangwatch_log("[HANGW] == такт: ловушек нет %lu мс — дамп потоков\r\n",
                           (unsigned long)(now - last));
         tnp_build_module_table();            /* свежие модули для RVA */
+        /* PASS_TNP_WATCH_RVA="rva1[,rva2..]" — дампа QWORD-ов главного
+         * образа каждый такт тишины (эволюция слова мутекса/фьюкса
+         * без отладчика; B-2050: слово GPA-мутекса bun 1.4.x)        */
+        {
+            char wr[128];
+            if (GetEnvironmentVariableA("PASS_TNP_WATCH_RVA", wr, sizeof(wr)) > 0
+                && tnp_nmods > 0) {
+                uintptr_t base = tnp_mods[0].lo;   /* главный exe */
+                char *p = wr;
+                while (*p) {
+                    unsigned long rva = strtoul(p, &p, 16);
+                    uint64_t v = 0;
+                    uintptr_t pg = 0;
+                    if (tnp_read_qword(base + rva, &v, &pg))
+                        tnp_hangwatch_log("[HANGW] WATCH rva=0x%lx -> 0x%I64x\r\n",
+                                          rva, v);
+                    else
+                        tnp_hangwatch_log("[HANGW] WATCH rva=0x%lx -> UNREADABLE\r\n", rva);
+                    if (*p == ',') p++; else break;
+                }
+            }
+        }
         /* все потоки процесса */
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap == INVALID_HANDLE_VALUE) continue;
