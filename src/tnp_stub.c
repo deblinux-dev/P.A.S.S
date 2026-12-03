@@ -613,6 +613,111 @@ static int emit_crc32_stub(wr_t *w, tnp_site *s, uint64_t base)
     return 0;
 }
 
+/* ──────────── CPUID-трамплин (B-2051) ────────────
+ * Заменяет in-context-эмуляцию CPUID в VEH (диагноз B-2050: правка
+ * CONTEXT держателя Zig GPA-мутекса → самодедлок bun 1.4.x; NOCPUID
+ * чист, 13.8K TZCNT-стабов OK). Вход — RIP-redirect из ловушки:
+ * обработчик ставит Rip = стаб и ВСЕ регистры остаются
+ * прикладными. Стаб:
+ *   1) обходит red zone (sub 0x88), строит rbp-кадр (как generic),
+ *      сохраняет ВСЕ 16 GPR + 16 XMM + флаги;
+ *   2) выравнивает RSP по ABI (and -16), cld, снимает 0x30
+ *      (тень Win 0x20 + буфер out[4] 0x10);
+ *   3) грузит аргументы ИЗ кадра (leaf = app-RAX, sub = app-RCX),
+ *      вызывает tnp_cpuid_trap_helper(buf);
+ *   4) разгружает buf в RAX/RBX/RCX/RDX (нуль-расширение 32 бит —
+ *      точная семантика CPUID), восстанавливает всё остальное,
+ *      jmp на site+2.
+ * Несохранённые регистры: только четыре выхода CPUID. Флаги —
+ * pushfq/popfq: реальный CPUID флаги не меняет.                  */
+static int emit_cpu_stub(wr_t *w, tnp_site *s, uint64_t base)
+{
+    const int64_t FR = -0x188;                  /* база кадра от rbp  */
+    emit_sub_rsp(w);                            /* обойти red zone    */
+    e8(w, 0x55);                                /* push rbp           */
+    e8(w, 0x48); e8(w, 0x89); e8(w, 0xE5);      /* mov rbp, rsp       */
+    e8(w, 0x48); e8(w, 0x81); e8(w, 0xEC); e32(w, 0x188); /* sub rsp */
+    /* сохранить 16 GPR: mov [rbp+d32], reg (rax/rcx — входы, читаем
+     * их потом из кадра; rbx/rdx — выходы, кадр для них не нужен,
+     * сохраняем единообразно)                                      */
+    for (int i = 0; i < 16; i++) {
+        uint8_t r = rex(1, i >= 8, 0, 0);
+        e8(w, r); e8(w, 0x89);
+        e8(w, 0x85 | ((i & 7) << 3));
+        e32(w, (uint32_t)(FR + i * 8));
+    }
+    /* gpr[5] (rbp) = app-rbp: mov rax,[rbp]; mov [rbp-0x160],rax */
+    e8(w, 0x48); e8(w, 0x8B); e8(w, 0x45); e8(w, 0x00);
+    e8(w, 0x48); e8(w, 0x89); e8(w, 0x85); e32(w, (uint32_t)(FR + 5 * 8));
+    /* gpr[4] (rsp) = app-rsp = rbp+0x90 (0x88 sub + слот push rbp) */
+    e8(w, 0x48); e8(w, 0x8D); e8(w, 0x85); e32(w, 0x90);
+    e8(w, 0x48); e8(w, 0x89); e8(w, 0x85); e32(w, (uint32_t)(FR + 4 * 8));
+    /* сохранить 16 XMM: movdqu [rbp+d32], xmm (C-хелпер волен
+     * использовать xmm: memcpy/спиллы компилятора)                 */
+    for (int i = 0; i < 16; i++) {
+        e8(w, 0xF3);
+        if (i >= 8) e8(w, 0x44);                 /* REX строго последним */
+        e8(w, 0x0F); e8(w, 0x7F);
+        e8(w, 0x85 | ((i & 7) << 3));
+        e32(w, (uint32_t)(FR + 0x80 + i * 16));
+    }
+    /* флаги: pushfq; pop [rbp-8] — реальный CPUID флаги не меняет,
+     * но call/арг-загрузка стаба обязаны их не трогать              */
+    e8(w, 0x9C);
+    e8(w, 0x8F); e8(w, 0x85); e32(w, (uint32_t)(FR + 0x180));
+    /* выравнивание под ABI + cld (DF мог быть 1 у приложения)      */
+    e8(w, 0x48); e8(w, 0x83); e8(w, 0xE4); e8(w, 0xF0); /* and rsp,-16 */
+    e8(w, 0xFC);                                /* cld                */
+    e8(w, 0x48); e8(w, 0x83); e8(w, 0xEC); e8(w, 0x30); /* sub rsp,0x30:
+                                                   buf 0x10 + тень 0x20 */
+    /* аргументы из кадра (rbp-относительно — rsp уже сдвинут):
+     *   leaf = app-RAX = [rbp+FR+0], sub = app-RCX = [rbp+FR+8]     */
+#if defined(_WIN32)
+    e8(w, 0x48); e8(w, 0x8B); e8(w, 0x8D); e32(w, (uint32_t)FR);        /* mov rcx,[..] */
+    e8(w, 0x48); e8(w, 0x8B); e8(w, 0x95); e32(w, (uint32_t)(FR + 8));  /* mov rdx,[..] */
+    e8(w, 0x49); e8(w, 0x89); e8(w, 0xE0);                              /* mov r8,rsp   */
+#else
+    e8(w, 0x48); e8(w, 0x8B); e8(w, 0xBD); e32(w, (uint32_t)FR);        /* mov rdi,[..] */
+    e8(w, 0x48); e8(w, 0x8B); e8(w, 0xB5); e32(w, (uint32_t)(FR + 8));  /* mov rsi,[..] */
+    e8(w, 0x48); e8(w, 0x89); e8(w, 0xE2);                              /* mov rdx,rsp  */
+#endif
+    e8(w, 0x48); e8(w, 0xB8); e64(w, (uint64_t)(uintptr_t)tnp_cpuid_trap_helper);
+    e8(w, 0xFF); e8(w, 0xD0);                   /* call rax          */
+    /* выходы из buf (rsp-relative, ДО снятия): нуль-расширение 32 —
+     * точная семантика записи CPUID в RAX/RBX/RCX/RDX              */
+    e8(w, 0x8B); e8(w, 0x04); e8(w, 0x24);                          /* mov eax,[rsp]   */
+    e8(w, 0x8B); e8(w, 0x5C); e8(w, 0x24); e8(w, 0x04);             /* mov ebx,[rsp+4] */
+    e8(w, 0x8B); e8(w, 0x4C); e8(w, 0x24); e8(w, 0x08);             /* mov ecx,[rsp+8] */
+    e8(w, 0x8B); e8(w, 0x54); e8(w, 0x24); e8(w, 0x0C);             /* mov edx,[rsp+12]*/
+    e8(w, 0x48); e8(w, 0x83); e8(w, 0xC4); e8(w, 0x30); /* add rsp,0x30 */
+    /* восстановить GPR КРОМЕ выходов CPUID (0=rax 1=rcx 2=rdx 3=rbx)
+     * и rsp/rbp (4/5 — как generic: якорь нужен до конца)          */
+    for (int i = 6; i < 16; i++) {
+        uint8_t r = rex(1, i >= 8, 0, 0);
+        e8(w, r); e8(w, 0x8B);
+        e8(w, 0x85 | ((i & 7) << 3));
+        e32(w, (uint32_t)(FR + i * 8));
+    }
+    /* восстановить XMM */
+    for (int i = 0; i < 16; i++) {
+        e8(w, 0xF3);
+        if (i >= 8) e8(w, 0x44);                 /* REX строго последним */
+        e8(w, 0x0F); e8(w, 0x6F);
+        e8(w, 0x85 | ((i & 7) << 3));
+        e32(w, (uint32_t)(FR + 0x80 + i * 16));
+    }
+    /* флаги: push [rbp-8]; popfq */
+    e8(w, 0xFF); e8(w, 0xB5); e32(w, (uint32_t)(FR + 0x180));
+    e8(w, 0x9D);
+    e8(w, 0x48); e8(w, 0x89); e8(w, 0xEC);      /* mov rsp, rbp       */
+    /* app-rbp — ПОСЛЕДНИМ: mov rbp,[rbp-0x160] (чтение до записи) */
+    e8(w, 0x48); e8(w, 0x8B); e8(w, 0xAD); e32(w, (uint32_t)(FR + 5 * 8));
+    /* вернуть rsp: sub 0x88 + брошенный слот push rbp = +0x90 */
+    e8(w, 0x48); e8(w, 0x8D); e8(w, 0xA4); e8(w, 0x24); e32(w, 0x90);
+    emit_jmp_rel32(w, base, s->pc + s->d.len);
+    return 0;
+}
+
 /* дамп стаба в момент генерации (PASS_TNP_DUMP=файл): дописывает
  * [32-байтный заголовок: pc, stub, form, len][байты стаба].
  * Только сисколлы open/write — безопасно внутри ловушки.          */
@@ -645,13 +750,33 @@ extern void tnp_stat_add_generic(void);
 
 int tnp_emit_stub(tnp_site *s)
 {
-    if (s->d.len < 5) return 0;                 /* jmp не влезет */
-    uint8_t *mem = tnp_pool_reserve(s->pc, TNP_STUB_MAX);
-    if (mem == NULL) return 0;
-    wr_t w = { mem, 0 };
-    uint64_t base = (uint64_t)(uintptr_t)mem;
+    uint8_t *mem;
+    wr_t w;
+    uint64_t base;
     int native_ok = -1;
-    const tnp_cfg_t *cfg = tnp_cfg_ptr();
+    const tnp_cfg_t *cfg;
+    /* B-2051: CPUID (len=2) живёт ТОЛЬКО трамплином — вход по
+     * RIP-redirect из ловушки, E9 не нужен: проверка len<5 ниже
+     * к нему неприменима                                        */
+    if (s->d.form == TNP_F_CPUID) {
+        mem = tnp_pool_reserve(s->pc, TNP_STUB_MAX);
+        if (mem == NULL) return 0;
+        w.b = mem; w.n = 0;
+        base = (uint64_t)(uintptr_t)mem;
+        if (emit_cpu_stub(&w, s, base) != 0) return 0;
+        tnp_stub_commit(mem, (w.n + 15) & ~(size_t)15);
+        s->stub = (uintptr_t)mem;
+        tnp_dump_stub(s->pc, s->stub, s->d.form, mem, w.n);
+        tnp_stat_add_native();
+        return 1;
+    }
+    if (s->d.len < 5) return 0;                 /* jmp не влезет */
+    mem = tnp_pool_reserve(s->pc, TNP_STUB_MAX);
+    if (mem == NULL) return 0;
+    w.b = mem; w.n = 0;
+    base = (uint64_t)(uintptr_t)mem;
+    native_ok = -1;
+    cfg = tnp_cfg_ptr();
     if (cfg->stub_native) {
         switch (s->d.form) {
         case TNP_F_TZCNT: case TNP_F_LZCNT:

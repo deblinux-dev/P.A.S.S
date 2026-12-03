@@ -492,9 +492,13 @@ static struct { uintptr_t base, size; } g_eh = { 0, 0 };
 static int tnp_verify_start(tnp_os_t *os, uintptr_t addr)
 {
     (void)os;
+    /* B-2051: внешний список границ (objdump) — ПЕРВИЧНЫЙ источник:
+       это точная истина границ инструкции, бинарный поиск O(log n).
+       Раньше файл был fallback'ом «только без eh_frame», и скан bun
+       (~60МБ текста, гигантские функции) уходил в минуты на каждый
+       walk под TCG. Списка нет → eh_frame walk (прежняя логика).   */
+    if (g_vcount > 0) return verify_in_file(addr);
     if (g_eh.base == 0 || g_eh.size < 16) {
-        /* unwind-информации нет: верифицируем по внешнему списку границ */
-        if (g_vcount > 0) return verify_in_file(addr);
         return 1;                                     /* не проверить — доверяем */
     }
     uint8_t *h = (uint8_t *)g_eh.base;
@@ -758,10 +762,11 @@ static void print_stats(void)
     if (getenv("PASS_TNP_STAT") == NULL) return;   /* production-silent */
     const tnp_stat_t *st = tnp_stats();
     fprintf(stderr, "TNP: сайты=%u ловушки=%u эмулировано=%u "
-            "jmp-латки=%u int3-латки=%u стабы: нативных=%u generic=%u\n",
+            "jmp-латки=%u int3-латки=%u стабы: нативных=%u generic=%u "
+            "cpuid-трамплин=%u\n",
             st->n_sites, st->n_traps, st->n_emulated,
             st->n_patched_jmp, st->n_patched_int3,
-            st->n_stub_native, st->n_stub_generic);
+            st->n_stub_native, st->n_stub_generic, st->n_cpuid_stub);
 }
 
 static void tnp_linux_init(void)

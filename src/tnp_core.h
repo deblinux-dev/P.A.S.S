@@ -155,6 +155,10 @@ uint8_t *tnp_rm_addr(const tnp_regs *r, const tnp_insn *d);
 void tnp_cpuid_spoof(uint32_t leaf, uint32_t sub,
                      uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *dd);
 
+/* B-2051: хелпер CPUID-трамплина (вызывается ИЗ стаба, не из VEH).
+ * out[4] = {RAX, RBX, RCX, RDX} — ровно выходы инструкции CPUID. */
+void tnp_cpuid_trap_helper(uint32_t leaf, uint32_t sub, uint32_t out[4]);
+
 /* length-декодер x86-64: длина инструкции от p до конца функции end
  * (0 = не смог декодировать). Единый для verify_start Windows/.pdata
  * и Linux/.eh_frame. */
@@ -187,6 +191,7 @@ uintptr_t tnp_bp_site(uintptr_t rip);
 typedef struct {
     uint32_t n_sites, n_traps, n_emulated, n_patched_jmp, n_patched_int3;
     uint32_t n_stub_native, n_stub_generic;
+    uint32_t n_cpuid_stub;      /* B-2051: ловушек CPUID, ушедших в трамплин */
 } tnp_stat_t;
 const tnp_stat_t *tnp_stats(void);
 

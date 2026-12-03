@@ -17,6 +17,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <signal.h>
+#include <dlfcn.h>
 #include <sys/ucontext.h>
 #include <wmmintrin.h>
 #include <nmmintrin.h>
@@ -308,6 +309,45 @@ int main(int argc, char **argv)
         int lzcnt = (c >> 5) & 1;
         printf("cpuid-spoof: sse42=%d avx=%d popcnt=%d lzcnt=%d\n",
                sse42, avx, pcnt, lzcnt);
+    }
+
+    /* ── B-2051: CPUID-трамплин — матрица листов/саблистов ──
+     * В режиме tnp каждая строка — реальный CPUID сайта (ud2 →
+     * redirect на трамплин); ожидаемые значения берём из
+     * tnp_cpuid_trap_helper через dlsym (libtnp под прелоадом).
+     * ok=1 на КАЖДОЙ строке = трамплин байт-в-байт = эталону спуфа.
+     * В native-режиме блока нет (dlsym не найдёт).               */
+    {
+        void (*helper)(uint32_t, uint32_t, uint32_t *) =
+            (void (*)(uint32_t, uint32_t, uint32_t *))
+            dlsym(RTLD_DEFAULT, "tnp_cpuid_trap_helper");
+        if (helper != NULL) {
+            static const struct { uint32_t leaf, sub; } mtx[] = {
+                { 0x00000000u, 0 }, { 0x00000001u, 0 },
+                { 0x00000002u, 0 }, { 0x00000003u, 0 },
+                { 0x00000004u, 0 }, { 0x00000004u, 1 },
+                { 0x00000007u, 0 }, { 0x00000007u, 1 },
+                { 0x0000000Du, 0 }, { 0x0000000Du, 1 },
+                { 0x80000000u, 0 }, { 0x80000001u, 0 },
+                { 0x80000002u, 0 }, { 0xDEADBEEFu, 0x12345678u },
+            };
+            int bad = 0;
+            for (size_t i = 0; i < sizeof(mtx) / sizeof(mtx[0]); i++) {
+                uint32_t a, b, c, d, out[4];
+                __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                                 : "a"(mtx[i].leaf), "c"(mtx[i].sub));
+                helper(mtx[i].leaf, mtx[i].sub, out);
+                int ok = (a == out[0] && b == out[1] &&
+                          c == out[2] && d == out[3]);
+                if (!ok) bad++;
+                printf("cpuid-matrix: leaf=%08x sub=%08x "
+                       "a=%08x b=%08x c=%08x d=%08x ok=%d\n",
+                       mtx[i].leaf, mtx[i].sub,
+                       a, b, c, d, ok);
+            }
+            printf("cpuid-matrix: всего=%zu несовпало=%d\n",
+                   sizeof(mtx) / sizeof(mtx[0]), bad);
+        }
     }
     printf("E2E-DONE\n");
     return 0;

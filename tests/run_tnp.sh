@@ -59,12 +59,21 @@ gcc -O2 $FL -o tnp_e2e "$HERE/tnp_e2e.c" || { bad "сборка tnp_e2e"; exit 2
 ./tnp_e2e native > e_native.txt 2>&1
 PASS_TNP_EAGER=1 PASS_TNP_THRESH=999999 LD_PRELOAD="$LIB" ./tnp_e2e tnp > e_trap.txt 2>&1
 PASS_TNP_EAGER=1 PASS_TNP_THRESH=1     LD_PRELOAD="$LIB" ./tnp_e2e tnp > e_stub.txt 2>&1
-grep -v cpuid-spoof e_trap.txt | cmp -s - e_native.txt \
+# B-2051: строки cpuid-spoof/cpuid-matrix есть только в режиме tnp
+grep -vE 'cpuid-spoof|cpuid-matrix' e_trap.txt | cmp -s - e_native.txt \
     && ok "e2e: путь ловушек побайтно = native" || bad "e2e: путь ловушек"
-grep -v cpuid-spoof e_stub.txt | cmp -s - e_native.txt \
+grep -vE 'cpuid-spoof|cpuid-matrix' e_stub.txt | cmp -s - e_native.txt \
     && ok "e2e: путь стабов побайтно = native"  || bad "e2e: путь стабов"
 grep -q "^cpuid-spoof: sse42=1 avx=0 popcnt=1 lzcnt=1" e_stub.txt \
     && ok "cpuid-спуф (SSE4.2+/LZCNT вкл, AVX выкл)" || bad "cpuid-спуф"
+# B-2051: CPUID-трамплин — все листы/саблисты = эталону tnp_cpuid_spoof
+grep -q "^cpuid-matrix: всего=14 несовпало=0" e_trap.txt \
+    && grep -q "^cpuid-matrix: всего=14 несовпало=0" e_stub.txt \
+    && ok "cpuid-трамплин: матрица 14 листов = эталону спуфа (обе ловушки)" \
+    || bad "cpuid-трамплин (матрица листов)"
+grep -q "ok=0" <(grep '^cpuid-matrix:' e_trap.txt e_stub.txt) \
+    && bad "cpuid-трамплин: есть несовпавшие листы" \
+    || ok "cpuid-трамплин: ни одного несовпадения по регистрам"
 grep -q "^ud2-probe hits=1" e_stub.txt \
     && ok "ud2-проба приложения (цепочка обработчиков)" || bad "ud2-проба"
 grep -q "^E2E-DONE" e_stub.txt && grep -q "^E2E-DONE" e_trap.txt \

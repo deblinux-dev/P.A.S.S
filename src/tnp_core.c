@@ -174,6 +174,22 @@ void tnp_cpuid_spoof(uint32_t leaf, uint32_t sub,
     *pa = r[0]; *pb = r[1]; *pc = r[2]; *pd = r[3];
 }
 
+/* ── B-2051: хелпер CPUID-трамплина ──
+ * Вызывается ИЗ сгенерированного стаба (в контексте приложения, НЕ
+ * из VEH) — единственная точка, где CPUID-спуф выполняется как
+ * обычный C-код поверх честного ABI-вызова. leaf/sub — входы из
+ * RAX/RCX приложения; out[4] стаб разгружает в RAX/RBX/RCX/RDX.
+ * Вход может быть произвольным листом: спуф-ветки — leaf 1/7.0/
+ * 0x80000001/0xD, остальные проходят через честный CPUID хоста
+ * (внутри libtnp — не патчится: сканер не ходит по собственному
+ * образу). Потокобезопасность: tnp_cpuid_spoof не имеет общего
+ * мутируемого состояния (кроме ленивого int режима спуфа —
+ * безобидная гонка, значение детерминировано env).               */
+void tnp_cpuid_trap_helper(uint32_t leaf, uint32_t sub, uint32_t out[4])
+{
+    tnp_cpuid_spoof(leaf, sub, &out[0], &out[1], &out[2], &out[3]);
+}
+
 /* ──────────── length-декодер x86-64 (для verify_start) ────────────
  * Полное покрытие обычных форм: ModRM/SIB/disp/imm, jcc rel32,
  * imm-формы, F6/F7 группы, endbr. 0 = декодировать не смог.
@@ -1664,10 +1680,29 @@ static int tnp_int3_enabled(void)
     return tnp_int3_mode;
 }
 
+/* B-2051: CPUID-трамплин — по умолчанию ВСЕГДА (фикс детлока bun 1.4.x).
+ * PASS_TNP_CPUID_INCTX=1 — A/B-ключ диагностики на целевой машине:
+ * вернуть СТАРЫЙ in-context-путь (правка CONTEXT в VEH) — ожидание:
+ * детлок 1.4.x ВОССТАНАВЛИВАЕТСЯ, чем подтверждается диагноз.      */
+static int tnp_cpuid_inctx_mode = -1;
+static int tnp_cpuid_inctx(void)
+{
+    if (tnp_cpuid_inctx_mode < 0)
+        tnp_cpuid_inctx_mode = (getenv("PASS_TNP_CPUID_INCTX") != NULL);
+    return tnp_cpuid_inctx_mode;
+}
+
 static void tnp_maybe_patch(tnp_site *s)
 {
     if (s->patch_kind == TNP_PK_JMP || s->patch_kind == TNP_PK_INT3) return;
-    if (s->d.form == TNP_F_CPUID) return;       /* редкий: живёт на ud2 */
+    /* B-2051: CPUID не латается ни jmp, ни int3 (len=2) — вместо этого
+     * генерируется трамплин и сайт живёт на ud2: ловушка → VEH ставит
+     * Rip = стаб (redirect, БЕЗ in-context правок регистров) → стаб
+     * вызывает tnp_cpuid_trap_helper и возвращается на site+2.       */
+    if (s->d.form == TNP_F_CPUID) {
+        if (s->stub == 0) tnp_emit_stub(s);
+        return;
+    }
     if (tnp_emit_stub(s)) {
         if (tnp_write_jmp_patch(s)) { tnp_stat.n_patched_jmp++; return; }
     }
@@ -1732,6 +1767,26 @@ int tnp_trap(uintptr_t pc, tnp_regs *regs, uint64_t *next_ip)
         s->count++;
         if (s->count >= (uint32_t)tnp_cfg.patch_thresh)
             tnp_maybe_patch(s);
+    }
+    /* ── B-2051: CPUID — redirect RIP на трамплин, БЕЗ in-context ──
+     * CPUID был единственной формой, которую VEH эмулировал правкой
+     * CONTEXT (Rip+=2 + RAX/RBX/RCX/RDX). Диагноз B-2050: самодедлок
+     * bun 1.4.x именно на CPUID-ловушках (NOCPUID чист, 13.8K
+     * TZCNT-ловушек OK) — in-context-правка контекста держателя
+     * Zig GPA-мутекса ломает путь после резюма. Теперь регистры не
+     * трогаются вовсе: контекст правит только Rip, вся работа — в
+     * стабе с честной машинной семантикой (флаги сохраняются
+     * pushfq/popfq, выходы RAX/RBX/RCX/RDX — как у реального CPUID). */
+    if (s->d.form == TNP_F_CPUID) {
+        if (s->stub == 0) tnp_maybe_patch(s);       /* фолбэк-генерация */
+        if (s->stub != 0 && !tnp_cpuid_inctx()) {
+            tnp_stat.n_cpuid_stub++;
+            if (tnp_os.log) tnp_os.log(&tnp_os, "TRAP: cpuid-stub\n");
+            *next_ip = s->stub;                     /* redirect RIP     */
+            return 1;
+        }
+        /* INCTX=1 (A/B-диагностика) или трамплин не удался (нет пула)
+         * — старый in-context-путь ниже                            */
     }
     if (tnp_os.log) tnp_os.log(&tnp_os, "TRAP: patched\n");
     if (!tnp_emulate_regs(regs, &s->d)) return 0;
@@ -1799,6 +1854,10 @@ static void tnp_scan_at(uint8_t *p, uint8_t *begin, uint8_t *end, int *nsites)
     tnp_os.code_writable(&tnp_os, p, 2, 0);
     tnp_os.flush_icache(&tnp_os, p, 2);
     s->patch_kind = TNP_PK_UD2;
+    /* B-2051: трамплин CPUID генерируем СРАЗУ на скане — ни одна
+     * ловушка не должна уйти на in-context-путь (в т.ч. до порога
+     * patch_thresh: первые N ловушек раньше эмулировались in-context) */
+    if (d.form == TNP_F_CPUID) tnp_emit_stub(s);
     (*nsites)++;
 }
 
@@ -1813,7 +1872,23 @@ int tnp_scan_range(uint8_t *begin, uint8_t *end)
             if (c1 == 0xA2 || c1 == 0x38 || c1 == 0x3A)
                 tnp_scan_at(p, begin, end, &nsites);
         } else if (c == 0xF3 || c == 0xF2 || c == 0x66) {
-            tnp_scan_at(p, begin, end, &nsites);
+            /* B-2051: дешёвый пре-фильтр. Все целевые формы с этими
+             * префиксами содержат 0F после цепочки префиксов:
+             *   F3 0F B8/BC/BD (popcnt/tzcnt/lzcnt), F2/F3 66 0F 38
+             *   F0/F1 (crc32/movbe), 66 0F 3A/38 xx (SSE4.1/4.2,
+             *   AES, PCLMUL). Между префиксом и 0F допустимы только
+             *   другие префиксы/REX (F3 41 0F B8 и т.п.). байт после
+             *   префикса, НЕ префикс и НЕ 0F → декодер обязан
+             *   отклонить (однобайтный опкод вне целевых форм) —
+             *   пропускаем вызов полного декода. В Zig/bun это ~90%
+             *   байтов 0x66/F3/F2 (immediates/disp перед REX-мова­ми). */
+            uint8_t c1 = p[1];
+            if (c1 == 0x0F || c1 == 0x66 || c1 == 0x67 ||
+                c1 == 0xF2 || c1 == 0xF3 || c1 == 0xF0 ||
+                c1 == 0x2E || c1 == 0x3E || c1 == 0x26 ||
+                c1 == 0x36 || c1 == 0x64 || c1 == 0x65 ||
+                (c1 >= 0x40 && c1 <= 0x4F))
+                tnp_scan_at(p, begin, end, &nsites);
         } else if (c == 0xC4) {
             tnp_scan_at(p, begin, end, &nsites);
         } else if (c >= 0x40 && c <= 0x4F) {
