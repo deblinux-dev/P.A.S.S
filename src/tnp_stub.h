@@ -6,6 +6,15 @@
 
 #include "tnp_core.h"
 
+/* ── маски CPUID-спуфа (ДОЛЖНЫ совпадать с tnp_core.c; вынесены для
+ * B-2053: E9-трамплин CPUID с инлайн-масками — без #UD/VEH вовсе).
+ * Референсная семантика: tnp_cpuid_spoof (дефолтный профиль, без
+ * PASS_TNP_LZCNT_LEAF/LEAF7/LEAFD — с ними сайт остаётся на ud2).   */
+#define TNP_L1_ECX_KEEP   0x0000E3FDu
+#define TNP_L1_ECX_EMU    ((1u << 1) | (1u << 19) | (1u << 20) | \
+                           (1u << 22) | (1u << 23) | (1u << 25))
+#define TNP_EXT_EDX_CLR   (((1u << 16) - 1u) << 16)   /* EDX 16..31 */
+
 /* тип латы на сайте */
 enum {
     TNP_PK_NONE = 0,   /* байты оригинальные (натуральный #UD)      */
@@ -20,6 +29,7 @@ typedef struct tnp_site {
     uintptr_t  stub;         /* адрес сгенерированного стаба */
     uint32_t   count;
     uint8_t    patch_kind;
+    uint8_t    patch_len;    /* B-2053: фактическая длина E9-латки   */
     tnp_insn   d;
 } tnp_site;
 
@@ -39,6 +49,7 @@ void     *tnp_pool_alloc_for(uintptr_t near_pc, size_t size);
 int       tnp_emit_stub(tnp_site *s);             /* 1 = стаб готов */
 int       tnp_write_jmp_patch(tnp_site *s);       /* атомарный CC→E9 */
 int       tnp_write_int3_patch(tnp_site *s);
+int       tnp_write_cpuid_jmp_patch(tnp_site *s, int window); /* B-2053 */
 void      tnp_stub_reset(void);                   /* тесты          */
 
 /* привязка ОС-адаптера (вызывает tnp_core_init) */

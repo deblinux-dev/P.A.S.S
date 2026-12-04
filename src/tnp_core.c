@@ -221,7 +221,12 @@ int tnp_insn_len(const uint8_t *p, const uint8_t *end)
             uint8_t sib_ = *p++; \
             if (mod_ == 0 && (sib_ & 7) == 5) p += 4; \
         } else if (mod_ == 0 && rm_ == 5) { p += 4; } \
-        else if (mod_ == 1) p += 1; \
+        /* B-2053: disp8/disp32 — при ЛЮБОМ rm (в т.ч. SIB): раньше     \
+         * обрабатывались только в ветке без SIB, из-за чего длина      \
+         * `mov [rsp+8],ecx` (89 4C 24 08) считалась 3 вместо 4 —       \
+         * walk десинхронизировался и релокация E9-трамплина срезала    \
+         * байт реальной инструкции.                                    */ \
+        if (mod_ == 1) p += 1; \
         else if (mod_ == 2) p += 4; \
         if (p > end) return 0; \
     } \
@@ -1824,30 +1829,30 @@ static int tnp_byte_is_prefix(uint8_t b)
            (b >= 0x40 && b <= 0x4F);
 }
 
-static void tnp_scan_at(uint8_t *p, uint8_t *begin, uint8_t *end, int *nsites)
+static int tnp_scan_at(uint8_t *p, uint8_t *begin, uint8_t *end, int *nsites)
 {
     tnp_insn d;
-    if (p + 16 >= end) return;
+    if (p + 16 >= end) return 1;
     /* 0F-лид без префикса перед ним: если перед 0F стоит префикс-
        байт, форма с префиксами уже поймана своим лидом, а декод
        с 0F дал бы неверную форму (movbe вместо crc32 и т.п.)      */
-    if (p > begin && *p == 0x0F && tnp_byte_is_prefix(p[-1])) return;
-    if (!tnp_decode(p, (uint64_t)(uintptr_t)p, &d)) return;
-    if (!tnp_cfg.eager_all && !tnp_form_mandatory(d.form)) return;
-    if (d.form == TNP_F_CPUID && getenv("PASS_TNP_NOCPUID") != NULL) return;
+    if (p > begin && *p == 0x0F && tnp_byte_is_prefix(p[-1])) return 1;
+    if (!tnp_decode(p, (uint64_t)(uintptr_t)p, &d)) return 1;
+    if (!tnp_cfg.eager_all && !tnp_form_mandatory(d.form)) return 1;
+    if (d.form == TNP_F_CPUID && getenv("PASS_TNP_NOCPUID") != NULL) return 1;
     if ((d.form == TNP_F_TZCNT || d.form == TNP_F_LZCNT) &&
-        getenv("PASS_TNP_NOTZCNT") != NULL) return;
+        getenv("PASS_TNP_NOTZCNT") != NULL) return 1;
     /* ложно-позитивный сайт (байты внутри чужой инструкции/данных):
        патч ud2 ломает disp/imm этой инструкции → AV или прыжок в кучу */
     if (tnp_os.verify_start &&
-        !tnp_os.verify_start(&tnp_os, (uintptr_t)p)) return;
-    if (tnp_site_lookup((uintptr_t)p) != NULL) return;
+        !tnp_os.verify_start(&tnp_os, (uintptr_t)p)) return 1;
+    if (tnp_site_lookup((uintptr_t)p) != NULL) return 1;
     tnp_site *s = tnp_site_register((uintptr_t)p, &d);
-    if (s == NULL) return;
+    if (s == NULL) return 1;
     tnp_logf("TNP: сайт %p форма=%d len=%d байты=%02x %02x %02x %02x\n",
              (void *)p, d.form, d.len, d.orig[0], d.orig[1],
              d.orig[2], d.orig[3]);
-    if (!tnp_os.code_writable(&tnp_os, p, 2, 1)) return;
+    if (!tnp_os.code_writable(&tnp_os, p, 2, 1)) return 1;
     volatile uint8_t *vp = p;
     vp[0] = 0x0F; vp[1] = 0x0B;                 /* ud2 */
     TNP_BARRIER();
@@ -1855,10 +1860,21 @@ static void tnp_scan_at(uint8_t *p, uint8_t *begin, uint8_t *end, int *nsites)
     tnp_os.flush_icache(&tnp_os, p, 2);
     s->patch_kind = TNP_PK_UD2;
     /* B-2051: трамплин CPUID генерируем СРАЗУ на скане — ни одна
-     * ловушка не должна уйти на in-context-путь (в т.ч. до порога
-     * patch_thresh: первые N ловушек раньше эмулировались in-context) */
-    if (d.form == TNP_F_CPUID) tnp_emit_stub(s);
+       ловушка не должна уйти на in-context-путь (в т.ч. до порога
+       patch_thresh: первые N ловушек раньше эмулировались in-context) */
+    if (d.form == TNP_F_CPUID) {
+        tnp_emit_stub(s);
+        /* B-2053: если сайт перелатан E9, сканер обязан перепрыгнуть
+         * ВСЁ окно (patch_len) — иначе дельта-E9 декодируется как
+         * байты и фейковый 0F A2 внутри неё регистрируется как
+         * сайт ВНУТРИ нашего патча (крушение трамплинов)            */
+        if (s->patch_kind == TNP_PK_JMP) {
+            (*nsites)++;
+            return s->patch_len > 0 ? s->patch_len : 5;
+        }
+    }
     (*nsites)++;
+    return 1;
 }
 
 int tnp_scan_range(uint8_t *begin, uint8_t *end)
@@ -1866,35 +1882,37 @@ int tnp_scan_range(uint8_t *begin, uint8_t *end)
     int nsites = 0;
     if (!tnp_inited || begin == NULL || end <= begin) return 0;
     for (uint8_t *p = begin; p + 4 < end; p++) {
+        int skip = 1;
         uint8_t c = *p;
         if (c == 0x0F) {
             uint8_t c1 = p[1];
             if (c1 == 0xA2 || c1 == 0x38 || c1 == 0x3A)
-                tnp_scan_at(p, begin, end, &nsites);
+                skip = tnp_scan_at(p, begin, end, &nsites);
         } else if (c == 0xF3 || c == 0xF2 || c == 0x66) {
             /* B-2051: дешёвый пре-фильтр. Все целевые формы с этими
-             * префиксами содержат 0F после цепочки префиксов:
-             *   F3 0F B8/BC/BD (popcnt/tzcnt/lzcnt), F2/F3 66 0F 38
-             *   F0/F1 (crc32/movbe), 66 0F 3A/38 xx (SSE4.1/4.2,
-             *   AES, PCLMUL). Между префиксом и 0F допустимы только
-             *   другие префиксы/REX (F3 41 0F B8 и т.п.). байт после
-             *   префикса, НЕ префикс и НЕ 0F → декодер обязан
-             *   отклонить (однобайтный опкод вне целевых форм) —
-             *   пропускаем вызов полного декода. В Zig/bun это ~90%
-             *   байтов 0x66/F3/F2 (immediates/disp перед REX-мова­ми). */
+               префиксами содержат 0F после цепочки префиксов:
+                 F3 0F B8/BC/BD (popcnt/tzcnt/lzcnt), F2/F3 66 0F 38
+                 F0/F1 (crc32/movbe), 66 0F 3A/38 xx (SSE4.1/4.2,
+                 AES, PCLMUL). Между префиксом и 0F допустимы только
+                 другие префиксы/REX (F3 41 0F B8 и т.п.). байт после
+                 префикса, НЕ префикс и НЕ 0F → декодер обязан
+                 отклонить (однобайтный опкод вне целевых форм) —
+                 пропускаем вызов полного декода. В Zig/bun это ~90%
+                 байтов 0x66/F3/F2 (immediates/disp перед REX-мова­ми). */
             uint8_t c1 = p[1];
             if (c1 == 0x0F || c1 == 0x66 || c1 == 0x67 ||
                 c1 == 0xF2 || c1 == 0xF3 || c1 == 0xF0 ||
                 c1 == 0x2E || c1 == 0x3E || c1 == 0x26 ||
                 c1 == 0x36 || c1 == 0x64 || c1 == 0x65 ||
                 (c1 >= 0x40 && c1 <= 0x4F))
-                tnp_scan_at(p, begin, end, &nsites);
+                skip = tnp_scan_at(p, begin, end, &nsites);
         } else if (c == 0xC4) {
-            tnp_scan_at(p, begin, end, &nsites);
+            skip = tnp_scan_at(p, begin, end, &nsites);
         } else if (c >= 0x40 && c <= 0x4F) {
             if (p[1] == 0x0F && p[2] == 0x38 && (p[3] == 0xF0 || p[3] == 0xF1))
-                tnp_scan_at(p, begin, end, &nsites);
+                skip = tnp_scan_at(p, begin, end, &nsites);
         }
+        p += skip - 1;                   /* B-2053: перепрыгнуть окно E9 */
     }
     return nsites;
 }
