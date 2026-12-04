@@ -11,6 +11,12 @@
  * eager (PASS_TNP_EAGER=1 по умолчанию в tnp-run). Продакшн-
  * оболочка — Windows pass_tnp.dll.
  *
+ * B-2052: PASS_TNP_SCAN_JIT=1 — перехват CPUID ВНЕ образа
+ * (анонимные exec-регионы: JIT/куча) — скан + интерпозиции
+ * mmap/mprotect (аналог IAT-хуков VirtualAlloc/VirtualProtect
+ * Windows-shell). Гипотеза B-2051: честный CPUID в куче даёт
+ * смешанный feature-профиль → детлок bun 1.4.x.
+ *
  * Запуск:  tools/tnp-run [--thresh N] [--eager 0|1] -- prog args
  * ============================================================ */
 #define _GNU_SOURCE
@@ -24,6 +30,7 @@
 #include <link.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -36,7 +43,49 @@
 
 /* ── лог ── */
 static FILE *g_log;
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+/* РЕКУРСИВНЫЙ мьютекс: обработчики ловушек держат его во время
+ * tnp_trap, а интерпозиции mmap/mprotect (B-2052) и JIT-скан
+ * берут его же на вложенных путях (code_writable из скана).   */
+static pthread_mutex_t g_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+
+/* ──────────── B-2052: SCAN_JIT — общие помощники ────────────
+ * (скан/интерпозиции — ниже, после скана модулей)               */
+static int tnp_scan_jit_mode = -1;
+static int tnp_scan_jit_enabled(void)
+{
+    if (tnp_scan_jit_mode < 0)
+        tnp_scan_jit_mode = (getenv("PASS_TNP_SCAN_JIT") != NULL);
+    return tnp_scan_jit_mode;
+}
+
+/* диапазоны, которые JIT-скан не трогает: наш RWX-пул стабов */
+typedef struct { uintptr_t lo, hi; } tnpskip_t;
+static tnpskip_t tnp_jit_skip[64];
+static int tnp_jit_skip_n;
+static void tnp_jit_skip_add(uintptr_t lo, uintptr_t hi)
+{
+    if (tnp_jit_skip_n < (int)(sizeof(tnp_jit_skip) / sizeof(tnp_jit_skip[0]))) {
+        tnp_jit_skip[tnp_jit_skip_n].lo = lo;
+        tnp_jit_skip[tnp_jit_skip_n].hi = hi;
+        tnp_jit_skip_n++;
+    }
+}
+static int tnp_jit_skipped(uintptr_t lo, uintptr_t hi)
+{
+    for (int i = 0; i < tnp_jit_skip_n; i++)
+        if (lo < tnp_jit_skip[i].hi && hi > tnp_jit_skip[i].lo) return 1;
+    return 0;
+}
+
+/* маркер потока «идёт JIT-скан» (мprotect/mmap изнутри скана
+ * не порождают рекурсию) */
+static __thread volatile int tnp_in_jit_scan;
+
+static void tnp_scan_jit_span(uintptr_t lo, uintptr_t hi, const char *why);
+
+static void *(*real_mmap)(void *, size_t, int, int, int, off_t);
+static int (*real_mprotect)(void *, size_t, int);
+static volatile int tnp_resolving_mem;
 
 static void os_log(tnp_os_t *os, const char *msg)
 {
@@ -56,6 +105,7 @@ static void *os_pool_alloc(tnp_os_t *os, size_t size, uintptr_t near_to)
         void *p = mmap((void *)hint, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) continue;
+        tnp_jit_skip_add((uintptr_t)p, (uintptr_t)p + size);   /* B-2052 */
         uintptr_t a = (uintptr_t)p;
         uint64_t d = (a > near_to) ? a - near_to : near_to - a;
         if (d < 0x7F000000ull) return p;
@@ -328,6 +378,15 @@ static void tnp_handler_ill(int sig, siginfo_t *si, void *uc_)
     memset(&r, 0, sizeof(r));
     uc_to_regs(&r, u, xmm);
     ok = tnp_trap(rip, &r, &next);
+    /* B-2052: rescan JIT-регионов после CPUID-ловушки — регионы,
+     * созданные/дописанные с прошлого скана, латуются до своих
+     * первых исполнений (g_lock уже держим; форма — из таблицы
+     * ПОСЛЕ tnp_trap: сайт мог быть зарегистрирован динамически). */
+    if (ok && tnp_scan_jit_enabled()) {
+        const tnp_insn *s2 = tnp_find_site(rip);
+        if (s2 != NULL && s2->form == TNP_F_CPUID)
+            tnp_scan_jit_span(0, (uintptr_t)-1, "trap");
+    }
     pthread_mutex_unlock(&g_lock);
     if (g_log)
         fprintf(g_log, "TRAP: %s rip=%p ok=%d next=%p форма=%d\r\n",
@@ -489,9 +548,19 @@ static int verify_in_file(uintptr_t addr)
  * init_loc/fde — sdata4 datarel (стандарт для gcc/clang/LLVM).     */
 static struct { uintptr_t base, size; } g_eh = { 0, 0 };
 
+/* границы исполнимых сегментов ГЛАВНОГО образа — для быстрого
+ * отсечения JIT-адресов в verify_start (B-2052); заполняется в
+ * phdr_cb во время init-скана */
+static uintptr_t g_mainx_lo, g_mainx_hi;
+
 static int tnp_verify_start(tnp_os_t *os, uintptr_t addr)
 {
     (void)os;
+    /* B-2052: адрес ВНЕ главного образа — JIT/heap → доверять сразу,
+       ДО VERIFY_FILE и eh_frame: оба списка границ покрывают только
+       образ; вешать walk по чужой таблице на JIT-адреса нельзя */
+    if (g_mainx_lo != 0 && (addr < g_mainx_lo || addr >= g_mainx_hi))
+        return 1;
     /* B-2051: внешний список границ (objdump) — ПЕРВИЧНЫЙ источник:
        это точная истина границ инструкции, бинарный поиск O(log n).
        Раньше файл был fallback'ом «только без eh_frame», и скан bun
@@ -546,6 +615,163 @@ static int tnp_verify_start(tnp_os_t *os, uintptr_t addr)
     return 1;                                         /* точно совпали */
 }
 
+/* ──────────── B-2052: JIT-скан анонимных exec-регионов ────────────
+ * Аналог Windows-VirtualQuery walk (pass_tnp.c): читает
+ * /proc/self/maps и сканирует tnp_scan_range'ом АНОНИМНЫЕ
+ * exec-регионы (без имени файла = куча/JIT), пересекающиеся
+ * с [lo,hi), вне skip-листа (наш пул). ЛОК НЕ БЕРЁТ — вызывающий
+ * держит g_lock (обработчик ловушки — уже держит; интерпозиции/
+ * сторож берут сами).
+ *
+ * PASS_TNP_SCAN_JIT_MAX (байт) — лимит размера региона (0 = без
+ * лимита). ПОД QEMU-TCG ОБЯЗАТЕЛЕН: кодовый буфер TCG — анонимный
+ * RWX-регион qemu-процесса (≥32МБ) — сканировать его нельзя
+ * (ud2 внутри транслированного кода хоста = крах эмулятора);
+ * гостевые JIT-регионы тестов — KB-масштаб. В Windows-shell лимита
+ * нет — эмулятора нет, большие JIT-регионы (JSC) легитимны.   */
+static size_t tnp_jit_max_region(void)
+{
+    const char *e = getenv("PASS_TNP_SCAN_JIT_MAX");
+    return e ? (size_t)strtoull(e, NULL, 0) : 0;
+}
+
+/* Триггеры (PASS_TNP_SCAN_JIT=1): init / mmap / mprotect /
+ * trap (после CPUID-ловушки) / тик HANGWATCH — семантика как в
+ * Windows-shell: RW→RX патчится ПОСЛЕ записи кода, до первого
+ * исполнения; RWX-коммиты с записью ПОСЛЕ закрывают trap-rescan
+ * и тик HANGWATCH (осознанное ограничение, см. TNP-REPORT).   */
+static void tnp_scan_jit_span(uintptr_t lo, uintptr_t hi, const char *why)
+{
+    if (!tnp_scan_jit_enabled() || tnp_in_jit_scan) return;
+    tnp_in_jit_scan = 1;
+    int fd = open("/proc/self/maps", O_RDONLY);
+    if (fd >= 0) {
+        static char buf[1 << 16];
+        size_t have = 0;
+        char line[512];
+        int nreg = 0, nsites = 0;
+        while (have + 1 < sizeof(buf)) {
+            ssize_t r = read(fd, buf + have, sizeof(buf) - have - 1);
+            if (r <= 0) break;
+            have += (size_t)r;
+            buf[have] = 0;
+            char *cur = buf, *nl;
+            while ((nl = strchr(cur, '\n')) != NULL) {
+                size_t ll = (size_t)(nl - cur);
+                if (ll < sizeof(line)) {
+                    memcpy(line, cur, ll); line[ll] = 0;
+                    uintptr_t mlo, mhi;
+                    char perms[8];
+                    char path[256];
+                    path[0] = 0;
+                    /* addr-addr perms off dev inode [path]
+                       путь отсутствует → строка кончается на inode →
+                       sscanf вернёт 2 → анонимный регион               */
+                    if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %255s",
+                               &mlo, &mhi, perms, path) >= 2 &&
+                        perms[2] == 'x' && path[0] == 0 &&
+                        !tnp_jit_skipped(mlo, mhi)) {
+                        uintptr_t s = mlo > lo ? mlo : lo;
+                        uintptr_t e = mhi < hi ? mhi : hi;
+                        size_t rsz = mhi - mlo;
+                        if (s < e) {
+                            size_t cap = tnp_jit_max_region();
+                            if (cap != 0 && rsz > cap) {
+                                if (g_log)
+                                    fprintf(g_log, "TNP: JIT-скан: skip [%p+%llx) — регион > MAX(%zu)\n",
+                                            (void *)mlo,
+                                            (unsigned long long)rsz, cap);
+                            } else {
+                            int n = tnp_scan_range((uint8_t *)s, (uint8_t *)e);
+                            if (n > 0) {
+                                nreg++;
+                                nsites += n;
+                                if (g_log)
+                                    fprintf(g_log,
+                                            "TNP: JIT-скан(%s) [%p+%llx): %d сайтов\n",
+                                            why, (void *)s,
+                                            (unsigned long long)(e - s), n);
+                            }
+                            }
+                        }
+                    }
+                }
+                cur = nl + 1;
+            }
+            have = 0;
+            size_t left = strlen(cur);
+            if (left < sizeof(buf) - 1) { memmove(buf, cur, left + 1); have = left; }
+        }
+        close(fd);
+        if (nreg > 0 && g_log)
+            fprintf(g_log, "TNP: JIT-скан(%s): регионов=%d всего сайтов=%d\n",
+                    why, nreg, nsites);
+    }
+    tnp_in_jit_scan = 0;
+}
+
+/* ── B-2052: интерпозиция mmap/mprotect — аналог IAT-хуков
+ * VirtualAlloc/VirtualProtect Windows-shell: анонимные exec-регионы,
+ * созданные ПОСЛЕ init-скана, сканируются при переходе в
+ * исполнимость. dlsym-фолбэк на raw-syscall — на случай ре-входа
+ * из dlsym (malloc → mmap) до завершения резолва.              */
+static void tnp_resolve_memhooks(void)
+{
+    if (tnp_resolving_mem) return;
+    tnp_resolving_mem = 1;
+    if (real_mmap == NULL)
+        real_mmap = (void *(*)(void *, size_t, int, int, int, off_t))
+            dlsym(RTLD_NEXT, "mmap");
+    if (real_mprotect == NULL)
+        real_mprotect = (int (*)(void *, size_t, int))
+            dlsym(RTLD_NEXT, "mprotect");
+    tnp_resolving_mem = 0;
+}
+
+void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+{
+    int via_sys = 0;
+    if (real_mmap == NULL) {
+        if (tnp_resolving_mem) via_sys = 1;
+        else tnp_resolve_memhooks();
+    }
+    void *r;
+    if (via_sys || real_mmap == NULL)
+        r = (void *)(uintptr_t)syscall(SYS_mmap, addr, len, (long)prot,
+                                       (long)flags, fd, (long)off);
+    else
+        r = real_mmap(addr, len, prot, flags, fd, off);
+    if (r != MAP_FAILED && !via_sys && (prot & PROT_EXEC) &&
+        (flags & MAP_ANONYMOUS) && !tnp_in_jit_scan &&
+        tnp_scan_jit_enabled()) {
+        pthread_mutex_lock(&g_lock);
+        tnp_scan_jit_span((uintptr_t)r, (uintptr_t)r + len, "mmap");
+        pthread_mutex_unlock(&g_lock);
+    }
+    return r;
+}
+
+int mprotect(void *addr, size_t len, int prot)
+{
+    int via_sys = 0;
+    if (real_mprotect == NULL) {
+        if (tnp_resolving_mem) via_sys = 1;
+        else tnp_resolve_memhooks();
+    }
+    int r;
+    if (via_sys || real_mprotect == NULL)
+        r = (int)syscall(SYS_mprotect, addr, len, (long)prot);
+    else
+        r = real_mprotect(addr, len, prot);
+    if (r == 0 && !via_sys && (prot & PROT_EXEC) &&
+        !tnp_in_jit_scan && tnp_scan_jit_enabled()) {
+        pthread_mutex_lock(&g_lock);
+        tnp_scan_jit_span((uintptr_t)addr, (uintptr_t)addr + len, "mprotect");
+        pthread_mutex_unlock(&g_lock);
+    }
+    return r;
+}
+
 /* ── скан исполняемых сегментов ── */
 struct scan_ctx { int libs; };
 
@@ -562,6 +788,12 @@ static int phdr_cb(struct dl_phdr_info *info, size_t sz, void *data)
         }
         if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
         uint8_t *b = (uint8_t *)(info->dlpi_addr + ph->p_vaddr);
+        if (is_main) {
+            uintptr_t e = (uintptr_t)b + ph->p_memsz;
+            if (g_mainx_lo == 0 || (uintptr_t)b < g_mainx_lo)
+                g_mainx_lo = (uintptr_t)b;
+            if (e > g_mainx_hi) g_mainx_hi = e;
+        }
         int n = tnp_scan_range(b, b + ph->p_memsz);
         if (g_log)
             fprintf(g_log, "TNP: scan %s seg%d [%p+%llx): %d сайтов\n",
@@ -706,6 +938,14 @@ static void *lw_hangwatch(void *arg)
          * rt_sigaction напрямую, мимо перехвата sigaction) — вернуть:
          * на Windows это не нужно — VEH первый в цепи всегда.        */
         tnp_reassert_handlers();
+        /* B-2052: тик-скан JIT-регионов — страховка RWX-регионов,
+         * где код дописывается ПОСЛЕ коммита (интерпозиции такой
+         * переход не видят). Вне skip-листа, g_lock держим.        */
+        if (tnp_scan_jit_enabled()) {
+            pthread_mutex_lock(&g_lock);
+            tnp_scan_jit_span(0, (uintptr_t)-1, "hw");
+            pthread_mutex_unlock(&g_lock);
+        }
         uint64_t last = tnp_last_trap_tick();
         uint64_t now = os_now_ms(NULL);
         if (last != prev_tick) { prev_tick = last; dumped = 0; continue; }
@@ -788,6 +1028,8 @@ static void tnp_linux_init(void)
     if ((e = getenv("PASS_TNP_VERIFY_FILE")) != NULL && e[0])
         load_verify_file(e);
 
+    tnp_resolve_memhooks();                  /* B-2052: mmap/mprotect */
+
     tnp_os_t os;
     memset(&os, 0, sizeof(os));
     os.pool_alloc = os_pool_alloc;
@@ -803,6 +1045,15 @@ static void tnp_linux_init(void)
     struct scan_ctx ctx = { .libs = 0 };
     if ((e = getenv("PASS_TNP_SCANLIBS")) != NULL) ctx.libs = atoi(e);
     dl_iterate_phdr(phdr_cb, &ctx);
+
+    /* B-2052: init-скан анонимных exec-регионов (созданных ДО
+     * конструктора — JIT-память ранних стадий). Пул стабов уже в
+     * skip-листе (os_pool_alloc регистрирует каждый диапазон).   */
+    if (tnp_scan_jit_enabled()) {
+        pthread_mutex_lock(&g_lock);
+        tnp_scan_jit_span(0, (uintptr_t)-1, "init");
+        pthread_mutex_unlock(&g_lock);
+    }
 
     /* обработчики */
     struct sigaction sa;

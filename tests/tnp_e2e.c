@@ -7,7 +7,8 @@
  * печатает результат и флаги. ud2-проба приложения (как Zig/bun)
  * обязана работать и под ригом (цепочка обработчиков).
  * Вывод native и tnp прогонов обязан совпадать байт-в-байт
- * (кроме строки cpuid-spoof, есть только в режиме tnp).
+ * (кроме строк cpuid-spoof/cpuid-matrix/jit-cpuid, есть только
+ * в режиме tnp; jit-cpuid — B-2052, см. ниже).
  *
  * Сборка: gcc -O2 -msse4.2 -mpopcnt -mlzcnt -maes -mpclmul ...
  * ============================================================ */
@@ -19,6 +20,7 @@
 #include <signal.h>
 #include <dlfcn.h>
 #include <sys/ucontext.h>
+#include <sys/mman.h>
 #include <wmmintrin.h>
 #include <nmmintrin.h>
 #include <immintrin.h>
@@ -171,6 +173,82 @@ static void probe_ud2(void)
     printf("ud2-probe hits=%d\n", ud2_hits);
 }
 
+/* ── B-2052: CPUID в JIT-памяти (mmap+exec) — механическая проверка
+ * гипотезы B-2051 «честный CPUID вне образа → смешанный
+ * feature-профиль».
+ *
+ * ВАЖНО: массив НЕ const — иначе gcc инлайнит байты иммедиантами
+ * movabs в .text, и пара 0F A2 внутри иммедиата становится
+ * ложным сайтом eager-скана ОБРАЗА (класс B-2044: verify-walk
+ * может выйти точно на байт иммедиата) → ud2 в исходнике копии.
+ * Неконстантный массив живёт в .data (не exec-сегмент) — скан
+ * образа его не видит; JIT-регион патчится ТОЛЬКО через SCAN_JIT.
+ * volatile обязателен: gcc -O2 инлайнит в .text иммедиаты даже
+ * НЕконстантных статик-массивов с известным инициализатором.     */
+static volatile uint8_t jit_code[] = {
+    0x53,                           /* push %rbx                     */
+    0xB8, 0x01, 0x00, 0x00, 0x00,   /* mov  $1, %eax   (leaf 1)      */
+    0x31, 0xC9,                     /* xor  %ecx, %ecx (subleaf 0)   */
+    0x0F, 0xA2,                     /* cpuid                         */
+    0x89, 0xC8,                     /* mov  %ecx, %eax               */
+    0x5B,                           /* pop  %rbx                     */
+    0xC3                            /* ret                           */
+};
+typedef uint32_t (*jitfn_t)(void);
+static uint8_t *jit_buf2;           /* RWX-буфер для jit2 (см. main) */
+
+/* jit1 — ПРАВИЛЬНЫЙ JIT-паттерн: mmap RW → запись кода →
+ *   mprotect(RW→RX) → вызов ДО первых CPUID-ловушек образа.
+ *   Под SCAN_JIT патчится mprotect-интерпозицией ДО первого
+ *   исполнения (аналог IAT-хука VirtualProtect Windows-shell).
+ * jit2 — RWX-коммит: буфер создаётся ПУСТЫМ заранее (mmap-скан
+ *   вхолостую — как VirtualAlloc EXECUTE_READWRITE), код
+ *   дописывается сразу, НО вызов — ПОСЛЕ ловушек образа:
+ *   патчится ТОЛЬКО trap-rescan на CPUID-ловушке.            */
+
+typedef void (*helperfn_t)(uint32_t, uint32_t, uint32_t *);
+
+static void jit_section(helperfn_t helper)
+{
+    uint8_t *b1 = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint32_t c1 = 0xFFFFFFFFu;
+    if (b1 != MAP_FAILED) {
+        for (unsigned i = 0; i < sizeof(jit_code); i++)
+            b1[i] = jit_code[i];                 /* volatile-источник */
+        mprotect(b1, 4096, PROT_READ | PROT_EXEC);   /* RW→RX */
+        c1 = ((jitfn_t)b1)();
+    }
+    /* jit2: RWX-коммит ПУСТЫМ, код пишем сразу (ловушек ещё не было
+     * — патчить его сможет только trap-rescan при первых ловушках) */
+    jit_buf2 = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (jit_buf2 != MAP_FAILED)
+        for (unsigned i = 0; i < sizeof(jit_code); i++)
+            jit_buf2[i] = jit_code[i];
+    int ok1 = -1;
+    if (helper != NULL) {
+        uint32_t out[4];
+        helper(1, 0, out);
+        ok1 = (c1 == out[2]);        /* эталон = СПУФ (leaf 1 ECX)    */
+    }
+    printf("jit-cpuid1: c=%08x ok=%d\n", c1, ok1);
+}
+
+static void jit_section2(helperfn_t helper)
+{
+    uint32_t c2 = 0xFFFFFFFFu;
+    if (jit_buf2 != MAP_FAILED)
+        c2 = ((jitfn_t)jit_buf2)();
+    int ok2 = -1;
+    if (helper != NULL) {
+        uint32_t out[4];
+        helper(1, 0, out);
+        ok2 = (c2 == out[2]);
+    }
+    printf("jit-cpuid2: c=%08x ok=%d\n", c2, ok2);
+}
+
 static void hx(const unsigned char *p, int n, char *out)
 {
     for (int i = 0; i < n; i++) sprintf(out + i * 2, "%02x", p[i]);
@@ -298,6 +376,14 @@ int main(int argc, char **argv)
     /* ud2-проба приложения */
     probe_ud2();
 
+    /* ── B-2052: JIT-cpuid — ДО первых ловушек образа. Эталон
+     * (tnp_cpuid_trap_helper = СПУФ) есть только под ригом:
+     *   ok=-1 native; ok=0 под ригом без SCAN_JIT (честный JIT —
+     *   асимметрия с образом); ok=1 с SCAN_JIT (паритет).       */
+    helperfn_t helper = (helperfn_t)dlsym(RTLD_DEFAULT,
+                                          "tnp_cpuid_trap_helper");
+    jit_section(helper);
+
     /* CPUID-спуф (только режим tnp) */
     if (tnp_mode) {
         uint32_t a, b, c, d;
@@ -349,6 +435,11 @@ int main(int argc, char **argv)
                    sizeof(mtx) / sizeof(mtx[0]), bad);
         }
     }
+
+    /* ── B-2052: jit2 — вызов ПОСЛЕ ловушек образа (первая CPUID-
+     * ловушка выше уже сделала trap-rescan): под SCAN_JIT буфер
+     * к этому моменту запатчен БЕЗ mprotect-перехода.           */
+    jit_section2(helper);
     printf("E2E-DONE\n");
     return 0;
 }

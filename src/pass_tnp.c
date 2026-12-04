@@ -17,6 +17,14 @@
  *   PASS_TNP_THRESH=N  латать после N срабатываний (1)
  *   PASS_TNP_LOG=файл  журнал
  *   PASS_TNP_NOCHILD=1 не инжектиться в детей
+ *   PASS_TNP_SCAN_JIT=1 B-2052: перехват CPUID ВНЕ образа (JIT/
+ *                      heap-регионы): init-скан MEM_PRIVATE+EXECUTE
+ *                      (VirtualQuery), IAT-хуки VirtualAlloc/
+ *                      VirtualAlloc2/VirtualProtect главного образа
+ *                      (EXECUTE-коммит/защита → скан диапазона),
+ *                      rescan на CPUID-ловушках и тике HANGWATCH.
+ *                      Гипотеза B-2051: честный CPUID в куче даёт
+ *                      смешанный feature-профиль → детлок bun 1.4.x.
  * ============================================================ */
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
@@ -60,6 +68,46 @@ static void tnp_log_open(void)
                            FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
+/* ──────────── B-2052: SCAN_JIT — общие помощники ────────────
+ * (скан/хуки — ниже, после таблицы модулей и tnp_iat_hook)      */
+#define TNP_EXEC_PROT(p) \
+    ((p) & (PAGE_EXECUTE | PAGE_EXECUTE_READ | \
+            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
+
+static int tnp_scan_jit_mode = -1;
+static int tnp_scan_jit_enabled(void)
+{
+    if (tnp_scan_jit_mode < 0)
+        tnp_scan_jit_mode =
+            (GetEnvironmentVariableA("PASS_TNP_SCAN_JIT", NULL, 0) > 0);
+    return tnp_scan_jit_mode;
+}
+
+/* диапазоны, которые JIT-скан не трогает: наш RWX-пул стабов —
+ * иначе скан патчит/регистрирует сайты в СВОЕЙ генерируемой памяти
+ * и гоняется с генерацией стабов из другого потока              */
+typedef struct { uintptr_t lo, hi; } tnpskip_t;
+static tnpskip_t tnp_jit_skip[64];
+static int tnp_jit_skip_n;
+static void tnp_jit_skip_add(uintptr_t lo, uintptr_t hi)
+{
+    if (tnp_jit_skip_n < (int)(sizeof(tnp_jit_skip) / sizeof(tnp_jit_skip[0]))) {
+        tnp_jit_skip[tnp_jit_skip_n].lo = lo;
+        tnp_jit_skip[tnp_jit_skip_n].hi = hi;
+        tnp_jit_skip_n++;
+    }
+}
+static int tnp_jit_skipped(uintptr_t lo, uintptr_t hi)
+{
+    for (int i = 0; i < tnp_jit_skip_n; i++)
+        if (lo < tnp_jit_skip[i].hi && hi > tnp_jit_skip[i].lo) return 1;
+    return 0;
+}
+
+/* маркер потока «идёт JIT-скан»: переходы EXECUTE, вызванные самим
+ * сканом (code_writable → VirtualProtect), не порождают рекурсию */
+static __declspec(thread) volatile int tnp_in_jit_scan;
+
 /* ──────────── ОС-адаптер ──────────── */
 static void *os_pool_alloc(tnp_os_t *os, size_t size, uintptr_t near_to)
 {
@@ -73,6 +121,7 @@ static void *os_pool_alloc(tnp_os_t *os, size_t size, uintptr_t near_to)
         void *p = VirtualAlloc(hint, size, MEM_COMMIT | MEM_RESERVE,
                                PAGE_EXECUTE_READWRITE);
         if (p == NULL) continue;
+        tnp_jit_skip_add((uintptr_t)p, (uintptr_t)p + size);   /* B-2052 */
         uintptr_t a = (uintptr_t)p;
         uint64_t d = (a > near_to) ? a - near_to : near_to - a;
         if (d < 0x7F000000ull) return p;
@@ -222,6 +271,69 @@ static const char *tnp_mod_of(uintptr_t addr, DWORD *off)
     return "?";
 }
 
+/* ──────────── B-2052: JIT-скан (VirtualQuery walk) ────────────
+ * Обходит диапазон [lo,hi) и сканирует tnp_scan_range'ом
+ * КОММИТЧЕНЫЕ MEM_PRIVATE+EXECUTE регионы вне модулей и пула.
+ * ЛОК НЕ БЕРЁТ — вызывающий обязан держать tnp_lock (VEH держит;
+ * хуки/сторож берут сами; CRITICAL_SECTION реентерабелен).
+ *
+ * Триггеры (PASS_TNP_SCAN_JIT=1):
+ *   init          — после скана модулей;
+ *   VA/VP         — IAT-хуки VirtualAlloc/VirtualProtect главного
+ *                   образа при переходе в EXECUTE (регионы, созданные
+ *                   ПОСЛЕ init; RW→RX патчится ПОСЛЕ записи кода —
+ *                   до первого исполнения);
+ *   trap          — после каждой CPUID-ловушки (регионы, созданные
+ *                   между сканами);
+ *   hw            — тик HANGWATCH (страховка RWX-регионов, где код
+ *                   дописывается ПОСЛЕ коммита: их CPUID, исполненные
+ *                   до латания, остаются честными — ограничение
+ *                   механизма, осознано в B-2052).                     */
+static void tnp_scan_jit_span(uintptr_t lo, uintptr_t hi, const char *why)
+{
+    if (!tnp_scan_jit_enabled() || tnp_in_jit_scan) return;
+    tnp_in_jit_scan = 1;
+    uintptr_t a = lo & ~(uintptr_t)0xFFF;
+    int nreg = 0, nsites = 0;
+    while (a < hi) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)a, &mbi, sizeof(mbi)) != sizeof(mbi)) break;
+        uintptr_t rlo = (uintptr_t)mbi.BaseAddress;
+        uintptr_t rhi = rlo + mbi.RegionSize;
+        if (rhi <= a) break;                  /* защита от зависания */
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
+            TNP_EXEC_PROT(mbi.Protect) && !tnp_jit_skipped(rlo, rhi)) {
+            DWORD moff = 0;
+            if (tnp_mod_of(rlo, &moff)[0] == '?') {   /* вне образов */
+                int n = tnp_scan_range((uint8_t *)rlo, (uint8_t *)rhi);
+                if (n > 0) {
+                    nreg++;
+                    nsites += n;
+                    if (tnp_logh != INVALID_HANDLE_VALUE) {
+                        char msg[176];
+                        _snprintf(msg, sizeof(msg) - 1,
+                                  "TNP: JIT-скан(%s) [%p+%I64x): %d сайтов\r\n",
+                                  why, (void *)rlo,
+                                  (unsigned long long)(rhi - rlo), n);
+                        msg[sizeof(msg) - 1] = 0;
+                        os_log(NULL, msg);
+                    }
+                }
+            }
+        }
+        a = rhi;
+    }
+    if (nreg > 0 && tnp_logh != INVALID_HANDLE_VALUE) {
+        char msg[112];
+        _snprintf(msg, sizeof(msg) - 1,
+                  "TNP: JIT-скан(%s): регионов=%d всего сайтов=%d\r\n",
+                  why, nreg, nsites);
+        msg[sizeof(msg) - 1] = 0;
+        os_log(NULL, msg);
+    }
+    tnp_in_jit_scan = 0;
+}
+
 /* ── диагностика #BP (B-2044: opencode 0x80000003 на запатченном
  * сайте — VEH выходил ДО лога depth, т.е. pc=Rip-1 не совпал или
  * *(pc)!=0xCC). Логируем полную фактуру: точный Rip, ExceptionAddress,
@@ -352,6 +464,17 @@ static LONG NTAPI tnp_veh(PEXCEPTION_POINTERS ep)
     memset(&r, 0, sizeof(r));
     ctx_to_regs(&r, c, with_xmm);
     ok = tnp_trap(pc, &r, &next);
+    /* B-2052: rescan JIT-регионов после CPUID-ловушки — регионы,
+     * созданные/дописанные с прошлого скана, латуются до своих
+     * первых исполнений, если те ещё впереди (гипотеза B-2051:
+     * честный CPUID в куче — детлок bun 1.4.x). Форма берём из
+     * таблицы ПОСЛЕ tnp_trap: сайт мог быть зарегистрирован
+     * динамически (known == NULL на входе).                     */
+    if (ok && tnp_scan_jit_enabled()) {
+        const tnp_insn *s2 = tnp_find_site(pc);
+        if (s2 != NULL && s2->form == TNP_F_CPUID)
+            tnp_scan_jit_span(0, (uintptr_t)-1, "trap");
+    }
     LeaveCriticalSection(&tnp_lock);
     if (tnp_logh != INVALID_HANDLE_VALUE) os_log(NULL, "TNP: left\r\n");
     if (tnp_logh != INVALID_HANDLE_VALUE) {
@@ -388,6 +511,13 @@ static int tnp_verify_start(tnp_os_t *os, uintptr_t addr)
     if (v_base && addr >= v_lo && addr < v_hi) {
         mbase = v_base;
     } else {
+        /* B-2052: дешёвая проверка по таблице модулей ПЕРВЫМ делом:
+           адрес вне всех образов — JIT-память → доверять сразу.
+           Раньше каждый кандидат вне кеша уходил в Toolhelp-снапшот;
+           под хуками VirtualAlloc/VirtualProtect (SCAN_JIT) сотни
+           таких вызовов на скан — риск loader-lock и тормоза.      */
+        DWORD jmoff = 0;
+        if (tnp_nmods > 0 && tnp_mod_of(addr, &jmoff)[0] == '?') return 1;
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE,
                                                GetCurrentProcessId());
         if (snap == INVALID_HANDLE_VALUE) return 1;
@@ -604,6 +734,9 @@ static void tnp_iat_hook(const char *name, FARPROC hook, FARPROC *save)
         (base + nt->OptionalHeader.DataDirectory[1].VirtualAddress);
     if (nt->OptionalHeader.DataDirectory[1].VirtualAddress == 0) return;
     FARPROC cur = GetProcAddress(tnp_k32, name);
+    if (cur == NULL) return;      /* B-2052: не экспортируется — не хукать
+                                   * (иначе NULL-слоты delay-import примут
+                                   *  адрес хука) */
     for (; imp->Name; imp++) {
         IMAGE_THUNK_DATA *t = (IMAGE_THUNK_DATA *)(base + imp->FirstThunk);
         for (; t->u1.Function; t++) {
@@ -619,6 +752,71 @@ static void tnp_iat_hook(const char *name, FARPROC hook, FARPROC *save)
             }
         }
     }
+}
+
+/* ──────────── B-2052: IAT-хуки переходов в EXECUTE ────────────
+ * Ловят исполняемые регионы, созданные ПОСЛЕ init-скана. Хукается
+ * IAT ТОЛЬКО главного образа (как CreateProcessW/A): пути JIT
+ * bun (VirtualAlloc/VirtualProtect Zig/wtf) идут через его IAT.
+ * Ограничения: вызовы из ntdll/KernelBase мимо IAT и из других
+ * модулей не видны — их закрывают trap-rescan и тик HANGWATCH.  */
+static FARPROC tnp_real_VirtualAlloc = NULL;
+static FARPROC tnp_real_VirtualAlloc2 = NULL;
+static FARPROC tnp_real_VirtualProtect = NULL;
+
+static void tnp_scan_jit_hook_span(uintptr_t lo, uintptr_t hi, const char *why)
+{
+    EnterCriticalSection(&tnp_lock);
+    tnp_scan_jit_span(lo, hi, why);
+    LeaveCriticalSection(&tnp_lock);
+}
+
+static LPVOID WINAPI tnp_VirtualAlloc_hook(LPVOID addr, SIZE_T size,
+                                           DWORD type, DWORD prot)
+{
+    LPVOID r = ((LPVOID (WINAPI *)(LPVOID, SIZE_T, DWORD, DWORD))
+                tnp_real_VirtualAlloc)(addr, size, type, prot);
+    if (r != NULL && (type & MEM_COMMIT) && TNP_EXEC_PROT(prot))
+        tnp_scan_jit_hook_span((uintptr_t)r, (uintptr_t)r + size, "VA");
+    return r;
+}
+
+static LPVOID WINAPI tnp_VirtualAlloc2_hook(HANDLE proc, LPVOID base,
+                                            SIZE_T size, DWORD type,
+                                            DWORD prot, void *parms,
+                                            DWORD parmcount)
+{
+    LPVOID r = ((LPVOID (WINAPI *)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD,
+                                   void *, DWORD))
+                tnp_real_VirtualAlloc2)(proc, base, size, type, prot,
+                                        parms, parmcount);
+    if (r != NULL && proc == GetCurrentProcess() &&
+        (type & MEM_COMMIT) && TNP_EXEC_PROT(prot))
+        tnp_scan_jit_hook_span((uintptr_t)r, (uintptr_t)r + size, "VA2");
+    return r;
+}
+
+static BOOL WINAPI tnp_VirtualProtect_hook(LPVOID addr, SIZE_T size,
+                                           DWORD prot, PDWORD oldp)
+{
+    BOOL r = ((BOOL (WINAPI *)(LPVOID, SIZE_T, DWORD, PDWORD))
+              tnp_real_VirtualProtect)(addr, size, prot, oldp);
+    if (r && TNP_EXEC_PROT(prot))
+        tnp_scan_jit_hook_span((uintptr_t)addr, (uintptr_t)addr + size, "VP");
+    return r;
+}
+
+static void tnp_install_jit_hooks(void)
+{
+    if (!tnp_scan_jit_enabled() || tnp_k32 == NULL) return;
+    tnp_iat_hook("VirtualAlloc", (FARPROC)tnp_VirtualAlloc_hook,
+                 &tnp_real_VirtualAlloc);
+    tnp_iat_hook("VirtualAlloc2", (FARPROC)tnp_VirtualAlloc2_hook,
+                 &tnp_real_VirtualAlloc2);
+    tnp_iat_hook("VirtualProtect", (FARPROC)tnp_VirtualProtect_hook,
+                 &tnp_real_VirtualProtect);
+    if (tnp_logh != INVALID_HANDLE_VALUE)
+        os_log(NULL, "TNP: SCAN_JIT — хуки VA/VA2/VP установлены\r\n");
 }
 
 static void tnp_inject(HANDLE hproc)
@@ -794,6 +992,14 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
     uint64_t prev_tick = tnp_last_trap_tick();
     for (;;) {
         Sleep(1000);
+        /* B-2052: тик-скан JIT-регионов — страховка RWX-регионов,
+         * где код дописывается ПОСЛЕ коммита (хуки VA/VP такой
+         * переход не видят). Вне модулей/пула, tnp_lock держим.  */
+        if (tnp_scan_jit_enabled()) {
+            EnterCriticalSection(&tnp_lock);
+            tnp_scan_jit_span(0, (uintptr_t)-1, "hw");
+            LeaveCriticalSection(&tnp_lock);
+        }
         uint64_t last = tnp_last_trap_tick();
         uint64_t now  = (uint64_t)GetTickCount();
         if (last != prev_tick) {          /* активность вернулась */
@@ -907,11 +1113,21 @@ static void tnp_init(void)
                      &tnp_real_CreateProcessA);
     }
     tnp_build_module_table();            /* для VEH-лога без сисколлов */
+    /* B-2052: SCAN_JIT — хуки переходов в EXECUTE + init-скан.
+       Пул стабов уже мог появиться (скан модулей → трамплины) — он
+       в skip-листе; init-скан идёт ПОСЛЕ build_module_table, чтобы
+       tnp_mod_of отсекал образы без сисколлов.                  */
+    tnp_install_jit_hooks();
+    if (tnp_scan_jit_enabled()) {
+        EnterCriticalSection(&tnp_lock);
+        tnp_scan_jit_span(0, (uintptr_t)-1, "init");
+        LeaveCriticalSection(&tnp_lock);
+    }
     if (tnp_logh != INVALID_HANDLE_VALUE) {
         char msg[128];
         const tnp_stat_t *st = tnp_stats();
-        wsprintfA(msg, "TNP win: init ok, sites=%u mods=%d\r\n",
-                  st->n_sites, tnp_nmods);
+        wsprintfA(msg, "TNP win: init ok, sites=%u mods=%d scan_jit=%d\r\n",
+                  st->n_sites, tnp_nmods, tnp_scan_jit_enabled());
         os_log(&os, msg);
         wsprintfA(msg, "TNP: self=%p\r\n", (void *)tnp_self);
         os_log(&os, msg);

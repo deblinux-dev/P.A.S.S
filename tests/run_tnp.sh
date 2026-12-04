@@ -59,10 +59,12 @@ gcc -O2 $FL -o tnp_e2e "$HERE/tnp_e2e.c" || { bad "сборка tnp_e2e"; exit 2
 ./tnp_e2e native > e_native.txt 2>&1
 PASS_TNP_EAGER=1 PASS_TNP_THRESH=999999 LD_PRELOAD="$LIB" ./tnp_e2e tnp > e_trap.txt 2>&1
 PASS_TNP_EAGER=1 PASS_TNP_THRESH=1     LD_PRELOAD="$LIB" ./tnp_e2e tnp > e_stub.txt 2>&1
-# B-2051: строки cpuid-spoof/cpuid-matrix есть только в режиме tnp
-grep -vE 'cpuid-spoof|cpuid-matrix' e_trap.txt | cmp -s - e_native.txt \
+# B-2052: строки cpuid-spoof/cpuid-matrix/jit-cpuid есть только в режиме tnp
+# (jit-cpuid печатается в ОБОИХ режимах — фильтруем обе стороны)
+FILT='cpuid-spoof|cpuid-matrix|jit-cpuid'
+grep -vE "$FILT" e_trap.txt | cmp -s - <(grep -vE "$FILT" e_native.txt) \
     && ok "e2e: путь ловушек побайтно = native" || bad "e2e: путь ловушек"
-grep -vE 'cpuid-spoof|cpuid-matrix' e_stub.txt | cmp -s - e_native.txt \
+grep -vE "$FILT" e_stub.txt | cmp -s - <(grep -vE "$FILT" e_native.txt) \
     && ok "e2e: путь стабов побайтно = native"  || bad "e2e: путь стабов"
 grep -q "^cpuid-spoof: sse42=1 avx=0 popcnt=1 lzcnt=1" e_stub.txt \
     && ok "cpuid-спуф (SSE4.2+/LZCNT вкл, AVX выкл)" || bad "cpuid-спуф"
@@ -78,6 +80,34 @@ grep -q "^ud2-probe hits=1" e_stub.txt \
     && ok "ud2-проба приложения (цепочка обработчиков)" || bad "ud2-проба"
 grep -q "^E2E-DONE" e_stub.txt && grep -q "^E2E-DONE" e_trap.txt \
     && ok "полное прохождение обоих режимов" || bad "E2E-DONE"
+
+# ── B-2052: JIT-cpuid вне образа ──
+# Без SCAN_JIT JIT-cpuid ЧЕСТНЫЙ в обоих прогонах (c= совпадает с native)
+# при спуфнутом ОБРАЗЕ — механическая демонстрация асимметрии профиля.
+c_n="$(grep '^jit-cpuid' e_native.txt | grep -o 'c=[0-9a-f]*' | sort)"
+c_t="$(grep '^jit-cpuid' e_trap.txt   | grep -o 'c=[0-9a-f]*' | sort)"
+if [ -n "$c_n" ] && [ "$c_n" = "$c_t" ]; then
+    ok "e2e: JIT-cpuid вне образа ЧЕСТНЫЙ (асимметрия с образом: cpuid-spoof=1)"
+else
+    bad "e2e: JIT-cpuid честность (c= различаются native/tnp)"
+fi
+
+# ── B-2052: SCAN_JIT=1 — CPUID вне образа спуфится ──
+echo "── tnp_e2e SCAN_JIT: перехват CPUID вне образа (B-2052)"
+PASS_TNP_EAGER=1 PASS_TNP_THRESH=1 PASS_TNP_SCAN_JIT=1 \
+    PASS_TNP_LOG="$TMP/e_jit.log" LD_PRELOAD="$LIB" ./tnp_e2e tnp > e_jit.txt 2>&1
+if grep -q "^jit-cpuid1: .* ok=1" e_jit.txt && grep -q "^jit-cpuid2: .* ok=1" e_jit.txt; then
+    ok "SCAN_JIT: JIT-cpuid = спуф (обе ловушки, паритет с образом)"
+else
+    bad "SCAN_JIT: JIT-cpuid не спуфится"
+    grep '^jit-cpuid' e_jit.txt || true
+fi
+if grep -q "JIT-скан(mprotect)" "$TMP/e_jit.log" && grep -q "JIT-скан(trap)" "$TMP/e_jit.log"; then
+    ok "SCAN_JIT: оба триггера сработали (mprotect-хук + trap-rescan, лог)"
+else
+    bad "SCAN_JIT: триггеры в логе (mprotect/trap)"
+    grep 'JIT' "$TMP/e_jit.log" 2>/dev/null | head -10 || true
+fi
 
 echo "── bench_tnp smoke: контрольные суммы native vs TNP"
 gcc -O2 $FL -o bench_tnp "$HERE/bench_tnp.c" || { bad "сборка bench_tnp"; exit 2; }
