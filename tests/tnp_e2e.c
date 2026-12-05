@@ -203,8 +203,14 @@ static uint8_t *jit_buf2;           /* RWX-буфер для jit2 (см. main) *
  *   исполнения (аналог IAT-хука VirtualProtect Windows-shell).
  * jit2 — RWX-коммит: буфер создаётся ПУСТЫМ заранее (mmap-скан
  *   вхолостую — как VirtualAlloc EXECUTE_READWRITE), код
- *   дописывается сразу, НО вызов — ПОСЛЕ ловушек образа:
- *   патчится ТОЛЬКО trap-rescan на CPUID-ловушке.            */
+ *   дописывается сразу, вызов ПОСЛЕ ловушек образа.
+ *   B-2055: с E9-трамплином (B-2053) CPUID-ловушек на дефолтном
+ *   пути НЕТ вовсе → триггер «trap-rescan» мёртв; RWX-регионы
+ *   с записью после коммита латает ТИК HANGWATCH (200мс риг /
+ *   1с Windows). Поэтому перед вызовом — пауза ≥ тик: тест
+ *   проверяет, что тик-скан залатал регион до исполнения.    */
+
+#include <unistd.h>
 
 typedef void (*helperfn_t)(uint32_t, uint32_t, uint32_t *);
 
@@ -237,6 +243,9 @@ static void jit_section(helperfn_t helper)
 
 static void jit_section2(helperfn_t helper)
 {
+    /* B-2055: пауза ≥ тик HANGWATCH — на E9-путь ловушек нет, регион
+     * латает тик-скан; без паузыjit2 исполнялся бы ДО латания */
+    usleep(400 * 1000);
     uint32_t c2 = 0xFFFFFFFFu;
     if (jit_buf2 != MAP_FAILED)
         c2 = ((jitfn_t)jit_buf2)();
@@ -395,6 +404,32 @@ int main(int argc, char **argv)
         int lzcnt = (c >> 5) & 1;
         printf("cpuid-spoof: sse42=%d avx=%d popcnt=%d lzcnt=%d\n",
                sse42, avx, pcnt, lzcnt);
+    }
+
+    /* ── B-2055: трамплин с ветвлениями в окне (jcc rel8 → rel32
+     * рекод) + флаги ДО cpuid должны дожить до jcc ПОСЛЕ него
+     * (pushfq/popfq трамплина; cpuid флаги сохраняет по SDM).
+     * Счётчики taken/fall детерминированы → байт-в-байт diff
+     * native vs TNP (run_tnp.sh) ловит потерю ветвления.         */
+    {
+        uint32_t taken = 0, fall = 0;
+        for (int et = 1; et >= 0; et--) {
+            uint32_t t = 0, f = 0;
+            __asm__ volatile(
+                "cmp $0, %[et]\n\t"        /* флаги ДО cpuid: ZF=(et==0) */
+                "cpuid\n\t"                /* SITE — окно включит je+jmp  */
+                "je 1f\n\t"                /* jcc rel8 → рекод rel32      */
+                "incl %[f]\n\t"
+                "jmp 2f\n"
+                "1:\n\t"
+                "incl %[t]\n"
+                "2:"
+                : [t] "+r"(t), [f] "+r"(f)
+                : [et] "r"(et), "a"(1u), "c"(0u)
+                : "rbx", "rdx", "cc", "memory");
+            taken += t; fall += f;
+        }
+        printf("jcc-cpuid: taken=%u fall=%u\n", taken, fall);
     }
 
     /* ── B-2051: CPUID-трамплин — матрица листов/саблистов ──

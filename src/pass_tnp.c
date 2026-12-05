@@ -83,6 +83,16 @@ static int tnp_scan_jit_enabled(void)
     return tnp_scan_jit_mode;
 }
 
+/* B-2055: выгрузка следа CPUID по тику HANGWATCH (PASS_TNP_CPUID_TRACE) */
+static int tnp_trace_drain_on = -1;
+static int tnp_trace_drain_enabled(void)
+{
+    if (tnp_trace_drain_on < 0)
+        tnp_trace_drain_on =
+            (GetEnvironmentVariableA("PASS_TNP_CPUID_TRACE", NULL, 0) > 0);
+    return tnp_trace_drain_on;
+}
+
 /* диапазоны, которые JIT-скан не трогает: наш RWX-пул стабов —
  * иначе скан патчит/регистрирует сайты в СВОЕЙ генерируемой памяти
  * и гоняется с генерацией стабов из другого потока              */
@@ -992,6 +1002,20 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
     uint64_t prev_tick = tnp_last_trap_tick();
     for (;;) {
         Sleep(1000);
+        /* B-2055: выгрузка следа CPUID по тику (PASS_TNP_CPUID_TRACE):
+         * трамплин пишет вызовы в кольцевой буфер чистым асмом, вывод
+         * в лог — отсюда (отдельный поток), ABI трамплина не ломается. */
+        if (tnp_trace_drain_enabled()) {
+            uint32_t ents[256][2];
+            uint32_t n = tnp_cpuid_trace_drain(ents, 256);
+            if (n > 0) {
+                uint32_t pos0 = tnp_cpuid_trace_pos() - n;
+                for (uint32_t i = 0; i < n; i++)
+                    tnp_hangwatch_log("[CPUIDX] seq=%lu leaf=%08x sub=%u\r\n",
+                                      (unsigned long)(pos0 + i),
+                                      ents[i][0], ents[i][1]);
+            }
+        }
         /* B-2052: тик-скан JIT-регионов — страховка RWX-регионов,
          * где код дописывается ПОСЛЕ коммита (хуки VA/VP такой
          * переход не видят). Вне модулей/пула, tnp_lock держим.  */

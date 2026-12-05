@@ -99,7 +99,7 @@ else
     bad "SCAN_JIT: JIT-cpuid не спуфится"
     grep '^jit-cpuid' q_jit.txt
 fi
-grep -q "JIT-скан(mprotect)" q_jit.log && grep -q "JIT-скан(trap)" q_jit.log \
+grep -q "JIT-скан(mprotect)" q_jit.log && grep -q "JIT-скан(hw)" q_jit.log \
     && ok "SCAN_JIT: оба триггера в логе" || bad "SCAN_JIT: триггеры в логе"
 grep -q "skip \[" q_jit.log \
     && ok "SCAN_JIT_MAX: кодовый буфер TCG отсечён (skip в логе)" \

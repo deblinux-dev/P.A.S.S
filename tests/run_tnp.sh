@@ -102,11 +102,29 @@ else
     bad "SCAN_JIT: JIT-cpuid не спуфится"
     grep '^jit-cpuid' e_jit.txt || true
 fi
-if grep -q "JIT-скан(mprotect)" "$TMP/e_jit.log" && grep -q "JIT-скан(trap)" "$TMP/e_jit.log"; then
-    ok "SCAN_JIT: оба триггера сработали (mprotect-хук + trap-rescan, лог)"
+if grep -q "JIT-скан(mprotect)" "$TMP/e_jit.log" && grep -q "JIT-скан(hw)" "$TMP/e_jit.log"; then
+    ok "SCAN_JIT: оба триггера сработали (mprotect-хук + тик HANGWATCH, лог)"
 else
-    bad "SCAN_JIT: триггеры в логе (mprotect/trap)"
+    bad "SCAN_JIT: триггеры в логе (mprotect/hw)"
     grep 'JIT' "$TMP/e_jit.log" 2>/dev/null | head -10 || true
+fi
+
+echo "── PASS_TNP_CPUID_TRACE: след CPUID через кольцо E9-трамплина (B-2055)"
+gcc -O2 $FL -o cpuid_trace_probe "$HERE/cpuid_trace_probe.c" || { bad "сборка cpuid_trace_probe"; exit 2; }
+PASS_TNP_EAGER=1 PASS_TNP_CPUID_TRACE=1 PASS_TNP_LOG="$TMP/e_trace.log" \
+    LD_PRELOAD="$LIB" ./cpuid_trace_probe > tr_probe.out 2>&1
+if grep -q "\[CPUIDX\] seq=[0-9]* leaf=00000007 sub=0" "$TMP/e_trace.log" && \
+   grep -q "leaf=80000001" "$TMP/e_trace.log" && \
+   grep -q "leaf=00000001" "$TMP/e_trace.log"; then
+    ok "CPUID_TRACE: кольцо E9-трамплина → [CPUIDX] в логе (все 3 листа)"
+else
+    bad "CPUID_TRACE: [CPUIDX] в логе"
+    grep CPUIDX "$TMP/e_trace.log" 2>/dev/null | head -3 || true
+fi
+if grep -q "trace-probe done" tr_probe.out; then
+    ok "CPUID_TRACE: пробник дошёл до конца"
+else
+    bad "CPUID_TRACE: пробник не дошёл"
 fi
 
 echo "── bench_tnp smoke: контрольные суммы native vs TNP"

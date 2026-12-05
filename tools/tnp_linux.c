@@ -938,6 +938,21 @@ static void *lw_hangwatch(void *arg)
          * rt_sigaction напрямую, мимо перехвата sigaction) — вернуть:
          * на Windows это не нужно — VEH первый в цепи всегда.        */
         tnp_reassert_handlers();
+        /* B-2055: выгрузка следа CPUID по тику (PASS_TNP_CPUID_TRACE):
+         * трамплин пишет вызовы инлайн-асмом в кольцевой буфер libtnp,
+         * вывод в лог — отсюда (ABI трамплина не ломается).           */
+        if (g_log != NULL && getenv("PASS_TNP_CPUID_TRACE") != NULL) {
+            uint32_t ents[256][2];
+            uint32_t n = tnp_cpuid_trace_drain(ents, 256);
+            if (n > 0) {
+                uint32_t pos0 = tnp_cpuid_trace_pos() - n;
+                for (uint32_t i = 0; i < n; i++)
+                    fprintf(g_log, "[CPUIDX] seq=%lu leaf=%08x sub=%u\n",
+                            (unsigned long)(pos0 + i),
+                            ents[i][0], ents[i][1]);
+                fflush(g_log);
+            }
+        }
         /* B-2052: тик-скан JIT-регионов — страховка RWX-регионов,
          * где код дописывается ПОСЛЕ коммита (интерпозиции такой
          * переход не видят). Вне skip-листа, g_lock держим.        */

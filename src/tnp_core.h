@@ -159,6 +159,21 @@ void tnp_cpuid_spoof(uint32_t leaf, uint32_t sub,
  * out[4] = {RAX, RBX, RCX, RDX} — ровно выходы инструкции CPUID. */
 void tnp_cpuid_trap_helper(uint32_t leaf, uint32_t sub, uint32_t out[4]);
 
+/* ── B-2055: след CPUID-вызовов (PASS_TNP_CPUID_TRACE=1) ──
+ * Кольцевой буфер в .data libtnp: E9-трамплин пишет инлайн-асмом,
+ * C-путь (generic-стаб/эмуляция) — tnp_trace_push. Выгрузка —
+ * по тику HANGWATCH (оболочки), чтобы не ломать ABI трамплина.    */
+void     tnp_trace_push(uint32_t leaf, uint32_t sub);
+/* скопировать до max записей (от самой старой доступной);
+ * возвращает число скопированных. seq восстанавливается по порядку. */
+uint32_t tnp_cpuid_trace_drain(uint32_t (*dst)[2], uint32_t max);
+/* монотонный счётчик записей (для анализа дыр последовательности)   */
+uint32_t tnp_cpuid_trace_pos(void);
+
+/* B-2055: deliberate-замедлитель пути детекта (PASS_TNP_CPUID_SPIN=N).
+ * Единая точка для C-путей доставки CPUID (эмуляция/хелпер).        */
+void tnp_cpuid_spin(void);
+
 /* length-декодер x86-64: длина инструкции от p до конца функции end
  * (0 = не смог декодировать). Единый для verify_start Windows/.pdata
  * и Linux/.eh_frame. */

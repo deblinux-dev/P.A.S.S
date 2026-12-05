@@ -95,13 +95,13 @@ const uint32_t *tnp_crc32c_table(void) { return tnp_crc32c_tbl; }
  *                 на Penryn это ровно 0x02D8E3FF (наблюдение B-2042)
  *   leaf 7.0      Penryn лист 7 не имеет: EBX/ECX/EDX = 0 (раньше
  *                 сырой EBX хоста мог рекламировать AVX-512 и пр.)
- *   leaf 0x80000001  LZCNT on; AVX512-биты EDX (AMD) гасятся
+ *   leaf 0x80000001  LZCNT on; EDX 16..31 гасится (включая LM),
+ *                 EBX проходит RAW
  *   leaf 0xD      XSAVE скрыт → 0 (как DR: «XSAVE не выставлен» —
- *                 иначе leaf1 без XSAVE противоречит leaf D)      */
-#define TNP_L1_ECX_KEEP   0x0000E3FDull
-#define TNP_L1_ECX_EMU    ((1u << 1) | (1u << 19) | (1u << 20) | \
-                           (1u << 22) | (1u << 23) | (1u << 25))
-#define TNP_EXT_EDX_CLR   (((1u << 16) - 1u) << 16)   /* EDX 16..31 (= DR emu_cpuid) */
+ *                 иначе leaf1 без XSAVE противоречив)
+ * B-2055: константы масок (TNP_L1_ECX_KEEP/EMU, TNP_EXT_EDX_CLR)
+ * определены в tnp_stub.h — единый источник для спуфа и инлайн-
+ * масок E9-трамплина (B-2053); дубль здесь удалял gcc-warning'ом.  */
 
 /* ── переключаемые варианты спуф-профиля (диагностика bun 1.4.x
  * condvar-детлока, B-2045 п.2; прогонять на целевой машине):
@@ -187,13 +187,16 @@ void tnp_cpuid_spoof(uint32_t leaf, uint32_t sub,
  * безобидная гонка, значение детерминировано env).               */
 void tnp_cpuid_trap_helper(uint32_t leaf, uint32_t sub, uint32_t out[4])
 {
+    tnp_cpuid_spin();                  /* B-2055: замедлитель (диагностика) */
     tnp_cpuid_spoof(leaf, sub, &out[0], &out[1], &out[2], &out[3]);
     /* B-2054: след CPUID-вызовов (сравнение с DR-следом, -verbose 2):
      * PASS_TNP_CPUID_TRACE=1 + PASS_TNP_LOG. Каждый вызов = строка
      * "CPUID leaf sub -> eax ebx ecx edx".                                */
-    if (getenv("PASS_TNP_CPUID_TRACE") != NULL)
+    if (getenv("PASS_TNP_CPUID_TRACE") != NULL) {
+        tnp_trace_push(leaf, sub);     /* единый след обоих путей доставки */
         tnp_logf("CPUID %08x %u -> %08x %08x %08x %08x\n",
                  leaf, sub, out[0], out[1], out[2], out[3]);
+    }
 }
 
 /* ──────────── length-декодер x86-64 (для verify_start) ────────────
@@ -1458,8 +1461,18 @@ int tnp_emulate_regs(tnp_regs *r, const tnp_insn *d)
     switch (d->form) {
     case TNP_F_CPUID: {
         uint32_t a, b, c, dd;
+        /* B-2055: след CPUID generic-пути (ud2 → generic-стаб) —
+         * PASS_TNP_CPUID_TRACE; формат строки совпадает с хелпером
+         * трамплина (B-2054), след обоих путей сравним между собой.
+         * Спин — ДО спуфа: замедлитель равномерен по вызовам.        */
+        tnp_cpuid_spin();
         tnp_cpuid_spoof((uint32_t)r->gpr[0], (uint32_t)r->gpr[1],
                         &a, &b, &c, &dd);
+        if (getenv("PASS_TNP_CPUID_TRACE") != NULL) {
+            tnp_trace_push((uint32_t)r->gpr[0], (uint32_t)r->gpr[1]);
+            tnp_logf("CPUID-EMU %08x %u -> %08x %08x %08x %08x\n",
+                     (uint32_t)r->gpr[0], (uint32_t)r->gpr[1], a, b, c, dd);
+        }
         /* CPUID пишет RAX, RBX, RCX, RDX = gpr[0], gpr[3], gpr[1], gpr[2] */
         r->gpr[0] = a; r->gpr[3] = b; r->gpr[1] = c; r->gpr[2] = dd;
         return 1;

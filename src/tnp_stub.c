@@ -1,27 +1,28 @@
-﻿/* ============================================================
- * P.A.S.S. TNP вЂ” РіРµРЅРµСЂР°С‚РѕСЂ СЃС‚Р°Р±РѕРІ Рё Р»Р°С‚Р°РЅРёРµ СЃР°Р№С‚РѕРІ.
+/* ============================================================
+ * P.A.S.S. TNP — генератор стабов и латание сайтов.
  * ------------------------------------------------------------
- * Р”РІР° РєР»Р°СЃСЃР° СЃС‚Р°Р±РѕРІ:
- *  1. РќРђРўРР’РќР«Р• (Р±РµР· РІС‹Р·РѕРІР° C) РґР»СЏ РїСЂРѕСЃС‚С‹С… С„РѕСЂРј: TZCNT/LZCNT
- *     (bsf/bsr + С„Р»Р°РіРѕРІС‹Р№ С„РёРєСЃ lahf/sahf), POPCNT (SWAR),
- *     MOVBE (mov+bswap), CRC32 (С‚Р°Р±Р»РёС†Р°). Р¤Р»Р°РіРё вЂ” СЂРѕРІРЅРѕ РєР°Рє Сѓ
- *     Р¶РµР»РµР·Р° (РїСЂРѕР±Р° scripts/flags_probe.c: ZF=(res==0),
+ * Два класса стабов:
+ *  1. НАТИВНЫЕ (без вызова C) для простых форм: TZCNT/LZCNT
+ *     (bsf/bsr + флаговый фикс lahf/sahf), POPCNT (SWAR),
+ *     MOVBE (mov+bswap), CRC32 (таблица). Флаги — ровно как у
+ *     железа (проба scripts/flags_probe.c: ZF=(res==0),
  *     CF=(src==0), PF=AF=SF=OF=0).
- *  2. GENERIC C-СЃС‚Р°Р±: РєР°РґСЂ = tnp_regs (rbp-РѕС‚РЅРѕСЃРёС‚РµР»СЊРЅС‹Р№),
- *     РІС‹Р·РѕРІ tnp_stub_c_entry(regs, insn). Р”Р»СЏ СЃС‚СЂРѕРє/AES/PCLMUL/
- *     16-Р±РёС‚РЅС‹С… С„РѕСЂРј.
+ *  2. GENERIC C-стаб: кадр = tnp_regs (rbp-относительный),
+ *     вызов tnp_stub_c_entry(regs, insn). Для строк/AES/PCLMUL/
+ *     16-битных форм.
  *
- * Р›Р°С‚Р°РЅРёРµ СЃР°Р№С‚Р° (len>=5) вЂ” Р°С‚РѕРјР°СЂРЅС‹Р№ РїСЂРѕС‚РѕРєРѕР»:
- *   Р±Р°Р№С‚0 = CC (int3, Р°С‚РѕРјР°СЂРЅР°СЏ Р·Р°РїРёСЃСЊ) в†’ С…РІРѕСЃС‚ rel32 в†’ Р±Р°Р№С‚0 = E9
- *   в†’ РѕСЃС‚Р°С‚РѕРє РІ nop. Р›СЋР±РѕР№ РїРѕС‚РѕРє РІ РѕРєРЅРµ РІРёРґРёС‚ Р»РёР±Рѕ РѕСЂРёРіРёРЅР°Р»+Р»РѕРІСѓС€РєСѓ
- *   (int3 в†’ СЌРјСѓР»СЏС†РёСЏ РїРѕ len РѕСЂРёРіРёРЅР°Р»Р°), Р»РёР±Рѕ РіРѕС‚РѕРІС‹Р№ jmp.
- *   x86-TSO: СЃС‚РѕСЂРё РІРёРґРЅС‹ РІ РїРѕСЂСЏРґРєРµ РїСЂРѕРіСЂР°РјРјС‹ (РЅСѓР¶РµРЅ Р»РёС€СЊ
- *   РєРѕРјРїРёР»СЏС‚РѕСЂРЅС‹Р№ Р±Р°СЂСЊРµСЂ).
+ * Латание сайта (len>=5) — атомарный протокол:
+ *   байт0 = CC (int3, атомарная запись) → хвост rel32 → байт0 = E9
+ *   → остаток в nop. Любой поток в окне видит либо оригинал+ловушку
+ *   (int3 → эмуляция по len оригинала), либо готовый jmp.
+ *   x86-TSO: стори видны в порядке программы (нужен лишь
+ *   компиляторный барьер).
  * ============================================================ */
 #include "tnp_core.h"
 #include "tnp_stub.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 #if defined(_MSC_VER)
   #define TNP_NOINLINE __declspec(noinline)
@@ -29,15 +30,22 @@
 #else
   #define TNP_NOINLINE __attribute__((noinline))
   #define TNP_BARRIER() __asm__ __volatile__("" ::: "memory")
+  /* B-2055: риг-сборка libtnp_linux не проходила вовсе — tnp_emit_cpuid_e9
+   * (B-2053) вызывал только _snprintf (MSVC); glibc его не знает.
+   * Мапим на C99 snprintf. MSVC-gotcha B-2054 (отрицательный возврат
+   * при усечении → строка целиком отбрасывается) в этой форме кода
+   * дампа уже обработан проверкой k>0 — на риге snprintf возвращает
+   * would-be длину, проверки остаются корректными.               */
+  #define _snprintf snprintf
 #endif
 
-/* в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ РїСѓР»С‹ СЃС‚Р°Р±РѕРІ в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ */
+/* ──────────── пулы стабов ──────────── */
 #define TNP_POOL_SIZE   (4u * 1024u * 1024u)
-#define TNP_STUB_MAX    2048            /* СЂРµР·РµСЂРІ РЅР° СЃС‚Р°Р±+РґРµСЃРєСЂРёРїС‚РѕСЂ */
+#define TNP_STUB_MAX    2048            /* резерв на стаб+дескриптор */
 
 static tnp_pool *tnp_pools;
 
-/* РґРѕСЃС‚СѓРї Рє Р°РґР°РїС‚РµСЂСѓ СЏРґСЂР°: tnp_core_init РїСЂРёРІСЏР·С‹РІР°РµС‚ РµРіРѕ */
+/* доступ к адаптеру ядра: tnp_core_init привязывает его */
 tnp_os_t tnp__os;
 
 void tnp_stub_bind_os(const tnp_os_t *os)
@@ -45,7 +53,7 @@ void tnp_stub_bind_os(const tnp_os_t *os)
     tnp__os = *os;
 }
 
-/* СЂРµР·РµСЂРІРёСЂСѓРµС‚ РґРѕ max_size Р±Р°Р№С‚ РІ РїСѓР»Рµ РЅРµ РґР°Р»РµРµ 2 Р“Р‘ РѕС‚ near_to */
+/* резервирует до max_size байт в пуле не далее 2 ГБ от near_to */
 static uint8_t *tnp_pool_reserve(uintptr_t near_to, size_t max_size)
 {
     tnp_os_t *os = &tnp__os;
@@ -70,7 +78,7 @@ void *tnp_pool_alloc_for(uintptr_t near_to, size_t size)
 {
     uint8_t *r = tnp_pool_reserve(near_to, size);
     if (r == NULL) return NULL;
-    /* РєРѕРјРјРёС‚ СЃСЂР°Р·Сѓ: РёСЃРїРѕР»СЊР·СѓРµС‚СЃСЏ С‚РѕР»СЊРєРѕ РґРµСЃРєСЂРёРїС‚РѕСЂР°РјРё */
+    /* коммит сразу: используется только дескрипторами */
     for (tnp_pool *p = tnp_pools; p; p = p->next)
         if (r >= p->base && r < p->base + p->size) {
             p->used += (size + 15) & ~(size_t)15;
@@ -96,10 +104,79 @@ void tnp_stub_commit(uint8_t *at, size_t used)
 
 void tnp_stub_reset(void)
 {
-    /* С‚РµСЃС‚С‹: РїСѓР» РЅРµ РѕСЃРІРѕР±РѕР¶РґР°РµРј (СЃС‚Р°Р±С‹ РјРѕРіСѓС‚ Р±С‹С‚СЊ Р¶РёРІС‹) */
+    /* тесты: пул не освобождаем (стабы могут быть живы) */
 }
 
-/* в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ РїРёСЃР°С‚РµР»СЊ Р±Р°Р№С‚РѕРІ в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ */
+/* ──────────── след CPUID (B-2055) ────────────
+ * PASS_TNP_CPUID_TRACE=1: E9-трамплин пишет каждый вызов (leaf/sub) в
+ * кольцевой буфер в .data libtnp ЧИСТЫМ АСМОМ (mov/lea/and внутри окна
+ * pushfq/popfq; rax/rcx = входы cpuid не трогаются, rbx/rdx = выходы —
+ * их прикладные значения cpuid затирает сам, r10/r11 — под push/pop).
+ * Выгрузка буфера — tnp_cpuid_trace_drain() по тику HANGWATCH
+ * (отдельный поток оболочки) — вывод в лог не ломает ABI трамплина.
+ * Счётчик монотонный (маска TNP_TRACE_RING-1 даёт индекс слота):
+ * дыры в последовательности номеров = пропуски/гонка многопоточных
+ * вызовов (диагностика — однопоточный CPU-детект, гонка маловероятна).
+ * C-путь (generic-стаб → tnp_emulate_regs, INCTX) пишет ТОТ ЖЕ буфер
+ * через tnp_trace_push — единый след для обоих путей доставки.     */
+#define TNP_TRACE_RING 16384          /* записей (leaf+sub) = 128 КБ    */
+static volatile uint32_t tnp_trace_cnt;
+static uint32_t tnp_trace_ring[TNP_TRACE_RING][2];
+static int tnp_trace_mode = -1;       /* -1 = env не читан              */
+static int tnp_trace_on(void)
+{
+    if (tnp_trace_mode < 0)
+        tnp_trace_mode = (getenv("PASS_TNP_CPUID_TRACE") != NULL);
+    return tnp_trace_mode;
+}
+
+void tnp_trace_push(uint32_t leaf, uint32_t sub)
+{
+    uint32_t i = tnp_trace_cnt;
+    tnp_trace_ring[i & (TNP_TRACE_RING - 1)][0] = leaf;
+    tnp_trace_ring[i & (TNP_TRACE_RING - 1)][1] = sub;
+    tnp_trace_cnt = i + 1;             /* release-подобная последовательность */
+}
+
+uint32_t tnp_cpuid_trace_drain(uint32_t (*dst)[2], uint32_t max)
+{
+    uint32_t cnt = tnp_trace_cnt;      /* один снимок на дрейн           */
+    uint32_t start = (cnt > max) ? cnt - max : 0;
+    uint32_t n = cnt - start;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t idx = (start + i) & (TNP_TRACE_RING - 1);
+        dst[i][0] = tnp_trace_ring[idx][0];
+        dst[i][1] = tnp_trace_ring[idx][1];
+    }
+    return n;
+}
+
+uint32_t tnp_cpuid_trace_pos(void) { return tnp_trace_cnt; }
+
+/* ── B-2055: deliberate-замедлитель пути детекта (вектор 5 инструкции:
+ * TNP-детект медленнее/быстрее нативного → возможна гонка В САМОМ bun;
+ * PASS_TNP_CPUID_SPIN=N — N итераций пустого цикла на каждый CPUID-
+ * вызов (E9-трамплин: инлайн-асм; generic/INCTX: tnp_cpuid_spin).  */
+static int tnp_spin_mode = -1;
+static int tnp_spin_count(void)
+{
+    if (tnp_spin_mode < 0) {
+        const char *e = getenv("PASS_TNP_CPUID_SPIN");
+        tnp_spin_mode = (e != NULL) ? atoi(e) : 0;
+        if (tnp_spin_mode < 0) tnp_spin_mode = 0;
+    }
+    return tnp_spin_mode;
+}
+
+void tnp_cpuid_spin(void)
+{
+    int n = tnp_spin_count();
+    /* volatile-цикл — компилятор не выкинет; точка детекта замедляется
+     * равномерно на КАЖДЫЙ вызов (порядок и значения не меняются)     */
+    while (n-- > 0) TNP_BARRIER();
+}
+
+/* ──────────── писатель байтов ──────────── */
 typedef struct { uint8_t *b; size_t n; } wr_t;
 static void e8(wr_t *w, uint8_t v)  { w->b[w->n++] = v; }
 static void e32(wr_t *w, uint32_t v){ memcpy(w->b + w->n, &v, 4); w->n += 4; }
@@ -111,9 +188,9 @@ static uint8_t rex(int W, int R, int X, int B)
     return (uint8_t)(r ? 0x40 + r : 0);
 }
 
-/* в”Ђв”Ђ РїРµСЂРµ-РєРѕРґРёСЂРѕРІР°РЅРёРµ rm-РѕРїРµСЂР°РЅРґР° в”Ђв”Ђ
- * Р”РІРµ С„Р°Р·С‹: emit_rm_rex (REX вЂ” Р”Рћ РѕРїРєРѕРґР°), Р·Р°С‚РµРј emit_rm_operand
- * (modrm/sib/disp вЂ” РїРѕСЃР»Рµ РѕРїРєРѕРґР°). reg_field вЂ” РїРѕР»Рµ reg.          */
+/* ── пере-кодирование rm-операнда ──
+ * Две фазы: emit_rm_rex (REX — ДО опкода), затем emit_rm_operand
+ * (modrm/sib/disp — после опкода). reg_field — поле reg.          */
 static void emit_rm_rex(wr_t *w, const tnp_insn *d, uint8_t reg_field,
                         uint8_t rexbits)
 {
@@ -179,15 +256,15 @@ static void emit_rm_operand(wr_t *w, const tnp_insn *d, uint8_t reg_field,
     else if (mod == 2) e32(w, (uint32_t)disp);
 }
 
-/* MOV reg, rm  (size 1/2/4/8; 1/2 в†’ movzx).
- * REX РєРѕРґРёСЂСѓРµС‚ РўРћР›Р¬РљРћ emit_rm (РѕРґРёРЅ СЂР°Р·!), С‚СѓС‚ вЂ” С‚РѕР»СЊРєРѕ РѕРїРєРѕРґ. */
+/* MOV reg, rm  (size 1/2/4/8; 1/2 → movzx).
+ * REX кодирует ТОЛЬКО emit_rm (один раз!), тут — только опкод. */
 static void emit_load(wr_t *w, int dst, const tnp_insn *d, int size,
                       uint64_t stub_base)
 {
     uint8_t rexb = (uint8_t)(size == 8 ? 8 : 0);
     if (size == 1) {
         if (d->rm_is_reg) {
-            /* Р±Р°Р№С‚РѕРІС‹Рµ rsp..rdi/r8-15 С‚СЂРµР±СѓСЋС‚ REX (РёРЅР°С‡Рµ AH..BH) */
+            /* байтовые rsp..rdi/r8-15 требуют REX (иначе AH..BH) */
             if (dst >= 8 || d->rm_reg >= 4) {
                 uint8_t r = (uint8_t)(0x40 | (dst >= 8 ? 4 : 0) |
                                       (d->rm_reg >= 8 ? 1 : 0));
@@ -214,7 +291,7 @@ static void emit_load(wr_t *w, int dst, const tnp_insn *d, int size,
     emit_rm_operand(w, d, (uint8_t)(dst & 15), stub_base);
 }
 
-/* MOV rm, reg (size 4/8; 2 в†’ 66 89). REX вЂ” РІ emit_rm. */
+/* MOV rm, reg (size 4/8; 2 → 66 89). REX — в emit_rm. */
 static void emit_store(wr_t *w, int src, const tnp_insn *d, int size,
                        uint64_t stub_base)
 {
@@ -225,7 +302,7 @@ static void emit_store(wr_t *w, int src, const tnp_insn *d, int size,
     emit_rm_operand(w, d, (uint8_t)(src & 15), stub_base);
 }
 
-/* mov reg, reg (89-С„РѕСЂРјР°: reg=РёСЃС‚РѕС‡РЅРёРє) */
+/* mov reg, reg (89-форма: reg=источник) */
 static void emit_mov_rr(wr_t *w, int dst, int src, int size)
 {
     uint8_t r = rex(size == 8, src >= 8, 0, dst >= 8);
@@ -251,7 +328,7 @@ static void emit_bsf(wr_t *w, int dst, int src, int size, int is_bsr)
     e8(w, 0xC0 | ((dst & 7) << 3) | (src & 7));
 }
 
-/* movzx r32, r8-Р±Р°Р№С‚ СЂРµРіРёСЃС‚СЂР° (СѓС‡С‘С‚ SPL/BPL/SIL/DIL в†’ REX) */
+/* movzx r32, r8-байт регистра (учёт SPL/BPL/SIL/DIL → REX) */
 static void emit_movzx_r8(wr_t *w, int dst, int srcb)
 {
     uint8_t r = rex(0, dst >= 8, 0, srcb >= 4);
@@ -271,14 +348,14 @@ static void emit_pop(wr_t *w, int r_)
     e8(w, (uint8_t)(0x58 + (r_ & 7)));
 }
 
-/* mov r, imm32 (C7 /0 id); size 8 в†’ sign-extend (Р·РЅР°С‡РµРЅРёСЏ РјР°Р»С‹) */
+/* mov r, imm32 (C7 /0 id); size 8 → sign-extend (значения малы) */
 static void emit_mov_imm(wr_t *w, int r_, int size, uint32_t v)
 {
-    /* C7 /0 В«mov r/m, imm32В»: РїСЂРёС‘РјРЅРёРє вЂ” RM-РїРѕР»Рµ ModRM в†’ СЂР°СЃС€РёСЂСЏРµС‚СЃСЏ
-     * REX.B (Р° РЅРµ REX.R: reg-РїРѕР»Рµ Сѓ C7 /0 вЂ” СЂР°СЃС€РёСЂРµРЅРёРµ РѕРїРєРѕРґР°, РѕРЅРѕ
- * СЂР°РІРЅРѕ 0 Рё REX.R РёРіРЅРѕСЂРёСЂСѓРµС‚СЃСЏ). Р‘Р°Рі B-2046: РґР»СЏ dst=r8..r15 СЃС‚Р°Р±
-     * РїРёСЃР°Р» РІ rax/rdi/... (rm&7) РІРјРµСЃС‚Рѕ dst вЂ” tzcnt %r11d,%r15d РєР»Р°Р»
-     * 0x20 (С€РёСЂРёРЅСѓ) РІ EDI в†’ SIGSEGV opencode РЅР° mov 0x20(%rdi).   */
+    /* C7 /0 «mov r/m, imm32»: приёмник — RM-поле ModRM → расширяется
+     * REX.B (а не REX.R: reg-поле у C7 /0 — расширение опкода, оно
+ * равно 0 и REX.R игнорируется). Баг B-2046: для dst=r8..r15 стаб
+     * писал в rax/rdi/... (rm&7) вместо dst — tzcnt %r11d,%r15d клал
+     * 0x20 (ширину) в EDI → SIGSEGV opencode на mov 0x20(%rdi).   */
     uint8_t r = rex(size == 8, 0, 0, r_ >= 8);
     if (r) e8(w, r);
     e8(w, 0xC7);
@@ -286,17 +363,17 @@ static void emit_mov_imm(wr_t *w, int r_, int size, uint32_t v)
     e32(w, v);
 }
 
-/* РІС…РѕРґ/РІС‹С…РѕРґ СЃС‚Р°Р±Р°: РѕР±РѕР№С‚Рё RED ZONE (128 Р‘ РїРѕРґ rsp) вЂ” РїСѓС€Рё СЃС‚Р°Р±Р°
- * РѕР±СЏР·Р°РЅС‹ РїРёСЃР°С‚СЊ РќРР–Р• [rsp-128]. sub/add rsp вЂ” СЂРµРіРёСЃС‚СЂРѕРІС‹Рµ РѕРї-С†РёРё,
- * РїР°РјСЏС‚Рё РЅРµ С‚СЂРѕРіР°СЋС‚.                                                          */
+/* вход/выход стаба: обойти RED ZONE (128 Б под rsp) — пуши стаба
+ * обязаны писать НИЖЕ [rsp-128]. sub/add rsp — регистровые оп-ции,
+ * памяти не трогают.                                                          */
 static void emit_sub_rsp(wr_t *w)
 {
     e8(w, 0x48); e8(w, 0x81); e8(w, 0xEC); e32(w, 0x88);
 }
 static void emit_add_rsp(wr_t *w)
 {
-    /* lea rsp,[rsp+0x88]: РІРѕР·РІСЂР°С‚ rsp Р‘Р•Р— РёР·РјРµРЅРµРЅРёСЏ С„Р»Р°РіРѕРІ (add Р±С‹
-     * Р·Р°С‚С‘СЂ СЂРµР·СѓР»СЊС‚Р°С‚ С„Р»Р°РіРѕРІРѕРіРѕ С„РёРєСЃР° lahf/sahf)                    */
+    /* lea rsp,[rsp+0x88]: возврат rsp БЕЗ изменения флагов (add бы
+     * затёр результат флагового фикса lahf/sahf)                    */
     e8(w, 0x48); e8(w, 0x8D); e8(w, 0xA4); e8(w, 0x24); e32(w, 0x88);
 }
 
@@ -307,7 +384,7 @@ static void emit_jmp_rel32(wr_t *w, uint64_t stub_base, uint64_t target)
     e32(w, (uint32_t)(int64_t)((int64_t)target - (int64_t)end));
 }
 
-/* jcc rel8 СЃ Р±СЌРјРїР°С‚С‡РµРј: РІРѕР·РІСЂР°С‰Р°РµС‚ СЃРјРµС‰РµРЅРёРµ rel8 РІ СЃС‚Р°Р±Рµ */
+/* jcc rel8 с бэмпатчем: возвращает смещение rel8 в стабе */
 static size_t emit_jcc_rel8(wr_t *w, int cond /*0=O..7=BE*/)
 {
     e8(w, (uint8_t)(0x70 + cond));
@@ -315,7 +392,7 @@ static size_t emit_jcc_rel8(wr_t *w, int cond /*0=O..7=BE*/)
     e8(w, 0);                                   /* placeholder */
     return off;
 }
-/* jmp rel8 (Р±РµР·СѓСЃР»РѕРІРЅС‹Р№) СЃ Р±СЌРјРїР°С‚С‡РµРј */
+/* jmp rel8 (безусловный) с бэмпатчем */
 static size_t emit_jmp_rel8(wr_t *w)
 {
     e8(w, 0xEB);
@@ -329,9 +406,9 @@ static void patch_rel8(wr_t *w, size_t off, uint64_t stub_base, uint64_t target)
     w->b[off] = (uint8_t)rel;
 }
 
-/* С„Р»Р°РіРѕРІС‹Р№ С„РёРєСЃ: СЃРѕС…СЂР°РЅРёС‚СЊ ZF, РѕР±РЅСѓР»РёС‚СЊ SF/AF/PF/CF (keepZF: РјР°СЃРєР° 0x42,
- * РёРЅР°С‡Рµ 0x02), РѕРїС†РёРѕРЅР°Р»СЊРЅРѕ СѓСЃС‚Р°РЅРѕРІРёС‚СЊ CF (0x01). lahf/sahf РЅРµ С‚СЂРѕРіР°СЋС‚ OF;
- * OF РѕР±РЅСѓР»С‘РЅ РїСЂРµРґС‹РґСѓС‰РёРј bsf (СЌРјРїРёСЂРёРєР°: bsf РіР°СЃРёС‚ РІСЃРµ С€РµСЃС‚СЊ).           */
+/* флаговый фикс: сохранить ZF, обнулить SF/AF/PF/CF (keepZF: маска 0x42,
+ * иначе 0x02), опционально установить CF (0x01). lahf/sahf не трогают OF;
+ * OF обнулён предыдущим bsf (эмпирика: bsf гасит все шесть).           */
 static void emit_flag_fix(wr_t *w, int keep_zf, int set_cf)
 {
     e8(w, 0x50);                                /* push rax          */
@@ -361,8 +438,8 @@ static void emit_xor32(wr_t *w, int a, int b)
     e8(w, 0xC0 | ((a & 7) << 3) | (b & 7));
 }
 
-/* в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ generic C-СЃС‚Р°Р± в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ
- * rbp-РѕС‚РЅРѕСЃРёС‚РµР»СЊРЅС‹Р№ РєР°РґСЂ, СЃРѕРІРїР°РґР°СЋС‰РёР№ СЃ tnp_regs (base = rbp-0x188):
+/* ──────────── generic C-стаб ────────────
+ * rbp-относительный кадр, совпадающий с tnp_regs (base = rbp-0x188):
  *   gpr[i]  @ rbp-0x188+i*8,  xmm[i] @ rbp-0x108+i*16,  flags @ rbp-0x08 */
 TNP_NOINLINE void tnp_stub_c_entry(tnp_regs *r, const tnp_insn *d)
 {
@@ -371,14 +448,14 @@ TNP_NOINLINE void tnp_stub_c_entry(tnp_regs *r, const tnp_insn *d)
 
 static void emit_generic_stub(wr_t *w, tnp_site *s, uint64_t stub_base)
 {
-    const int64_t FR = -0x188;                  /* Р±Р°Р·Р° tnp_regs РѕС‚ rbp */
-    emit_sub_rsp(w);                            /* РѕР±РѕР№С‚Рё red zone    */
+    const int64_t FR = -0x188;                  /* база tnp_regs от rbp */
+    emit_sub_rsp(w);                            /* обойти red zone    */
     e8(w, 0x55);                                /* push rbp           */
     e8(w, 0x48); e8(w, 0x89); e8(w, 0xE5);      /* mov rbp, rsp       */
     e8(w, 0x48); e8(w, 0x81); e8(w, 0xEC); e32(w, 0x188); /* sub rsp */
-    /* СЃРѕС…СЂР°РЅРёС‚СЊ 16 GPR: mov [rbp+d32], reg.
-     * NB: rbp СѓР¶Рµ СЏРєРѕСЂСЊ вЂ” app-rbp Р»РµР¶РёС‚ РЅР° СЃС‚РµРєРµ [rbp]; app-rsp = rbp+8
-     * (РґРѕ push rbp). РћР±Р° СЃР»РѕС‚Р° С‡РёРЅРёРј РѕС‚РґРµР»СЊРЅС‹РјРё РёРЅСЃС‚СЂСѓРєС†РёСЏРјРё РЅРёР¶Рµ.   */
+    /* сохранить 16 GPR: mov [rbp+d32], reg.
+     * NB: rbp уже якорь — app-rbp лежит на стеке [rbp]; app-rsp = rbp+8
+     * (до push rbp). Оба слота чиним отдельными инструкциями ниже.   */
     for (int i = 0; i < 16; i++) {
         uint8_t r = rex(1, i >= 8, 0, 0);
         e8(w, r); e8(w, 0x89);
@@ -388,26 +465,26 @@ static void emit_generic_stub(wr_t *w, tnp_site *s, uint64_t stub_base)
     /* gpr[5] (rbp) = app-rbp: mov rax,[rbp]; mov [rbp-0x160],rax */
     e8(w, 0x48); e8(w, 0x8B); e8(w, 0x45); e8(w, 0x00);
     e8(w, 0x48); e8(w, 0x89); e8(w, 0x85); e32(w, (uint32_t)(FR + 5 * 8));
-    /* gpr[4] (rsp) = app-rsp = rbp+0x90 (0x88 sub + СЃР»РѕС‚ push rbp) */
+    /* gpr[4] (rsp) = app-rsp = rbp+0x90 (0x88 sub + слот push rbp) */
     e8(w, 0x48); e8(w, 0x8D); e8(w, 0x85); e32(w, 0x90);
     e8(w, 0x48); e8(w, 0x89); e8(w, 0x85); e32(w, (uint32_t)(FR + 4 * 8));
-    /* СЃРѕС…СЂР°РЅРёС‚СЊ 16 XMM: movdqu [rbp+d32], xmm */
+    /* сохранить 16 XMM: movdqu [rbp+d32], xmm */
     for (int i = 0; i < 16; i++) {
         e8(w, 0xF3);
-        if (i >= 8) e8(w, 0x44);                 /* REX СЃС‚СЂРѕРіРѕ РїРѕСЃР»РµРґРЅРёРј */
+        if (i >= 8) e8(w, 0x44);                 /* REX строго последним */
         e8(w, 0x0F); e8(w, 0x7F);
         e8(w, 0x85 | ((i & 7) << 3));
         e32(w, (uint32_t)(FR + 0x80 + i * 16));
     }
-    /* С„Р»Р°РіРё: pushfq; pop [rbp-8] */
+    /* флаги: pushfq; pop [rbp-8] */
     e8(w, 0x9C);
     e8(w, 0x8F); e8(w, 0x85); e32(w, (uint32_t)(FR + 0x180));
-    /* РІС‹СЂР°РІРЅРёРІР°РЅРёРµ СЃС‚РµРєР° РїРѕРґ РІС‹Р·РѕРІ + cld (DF РјРѕРі Р±С‹С‚СЊ 1 Сѓ РїСЂРёР»РѕР¶РµРЅРёСЏ) */
+    /* выравнивание стека под вызов + cld (DF мог быть 1 у приложения) */
     e8(w, 0x48); e8(w, 0x83); e8(w, 0xE4); e8(w, 0xF0); /* and rsp,-16 */
     e8(w, 0xFC);                                /* cld                */
-    /* РґРµСЃРєСЂРёРїС‚РѕСЂ С„РѕСЂРјС‹ вЂ” СЃСЂР°Р·Сѓ РїРѕСЃР»Рµ РєРѕРґР° (РІС‹СЂР°РІРЅРµРЅ РЅР° 8); Р°РґСЂРµСЃ
-     * РґРѕРїРёСЃС‹РІР°РµРј Р±СЌРјРїР°С‚С‡РµРј РїРѕСЃР»Рµ С‚РѕРіРѕ, РєР°Рє РєРѕРґ РґРѕРїРёСЃР°РЅ                */
-    /* Р°СЂРіСѓРјРµРЅС‚С‹ (imm64 Р°РґСЂРµСЃР° РґРµСЃРєСЂРёРїС‚РѕСЂР° вЂ” Р±СЌРјРїР°С‚С‡) */
+    /* дескриптор формы — сразу после кода (выравнен на 8); адрес
+     * дописываем бэмпатчем после того, как код дописан                */
+    /* аргументы (imm64 адреса дескриптора — бэмпатч) */
     size_t imm_off;
 #if defined(_WIN32)
     e8(w, 0x48); e8(w, 0x8D); e8(w, 0x8D); e32(w, (uint32_t)FR);   /* lea rcx */
@@ -418,7 +495,7 @@ static void emit_generic_stub(wr_t *w, tnp_site *s, uint64_t stub_base)
 #endif
     e8(w, 0x48); e8(w, 0xB8); e64(w, (uint64_t)(uintptr_t)tnp_stub_c_entry);
     e8(w, 0xFF); e8(w, 0xD0);                   /* call rax          */
-    /* РІРѕСЃСЃС‚Р°РЅРѕРІРёС‚СЊ GPR (РєСЂРѕРјРµ rsp Р rbp: СЏРєРѕСЂСЊ РµС‰С‘ РЅСѓР¶РµРЅ!) */
+    /* восстановить GPR (кроме rsp И rbp: якорь ещё нужен!) */
     for (int i = 0; i < 16; i++) {
         if (i == 4 || i == 5) continue;
         uint8_t r = rex(1, i >= 8, 0, 0);
@@ -426,56 +503,56 @@ static void emit_generic_stub(wr_t *w, tnp_site *s, uint64_t stub_base)
         e8(w, 0x85 | ((i & 7) << 3));
         e32(w, (uint32_t)(FR + i * 8));
     }
-    /* РІРѕСЃСЃС‚Р°РЅРѕРІРёС‚СЊ XMM */
+    /* восстановить XMM */
     for (int i = 0; i < 16; i++) {
         e8(w, 0xF3);
-        if (i >= 8) e8(w, 0x44);                 /* REX СЃС‚СЂРѕРіРѕ РїРѕСЃР»РµРґРЅРёРј */
+        if (i >= 8) e8(w, 0x44);                 /* REX строго последним */
         e8(w, 0x0F); e8(w, 0x6F);
         e8(w, 0x85 | ((i & 7) << 3));
         e32(w, (uint32_t)(FR + 0x80 + i * 16));
     }
-    /* С„Р»Р°РіРё: push [rbp-8]; popfq */
+    /* флаги: push [rbp-8]; popfq */
     e8(w, 0xFF); e8(w, 0xB5); e32(w, (uint32_t)(FR + 0x180));
     e8(w, 0x9D);
     e8(w, 0x48); e8(w, 0x89); e8(w, 0xEC);      /* mov rsp, rbp       */
-    /* app-rbp вЂ” РџРћРЎР›Р•Р”РќРРњ: mov rbp,[rbp-0x160] (С‡С‚РµРЅРёРµ РґРѕ Р·Р°РїРёСЃРё) */
+    /* app-rbp — ПОСЛЕДНИМ: mov rbp,[rbp-0x160] (чтение до записи) */
     e8(w, 0x48); e8(w, 0x8B); e8(w, 0xAD); e32(w, (uint32_t)(FR + 5 * 8));
-    /* РІРµСЂРЅСѓС‚СЊ rsp: sub 0x88 + Р±СЂРѕС€РµРЅРЅС‹Р№ СЃР»РѕС‚ push rbp = +0x90 */
+    /* вернуть rsp: sub 0x88 + брошенный слот push rbp = +0x90 */
     e8(w, 0x48); e8(w, 0x8D); e8(w, 0xA4); e8(w, 0x24); e32(w, 0x90);
     emit_jmp_rel32(w, stub_base, s->pc + s->d.len);
-    /* РґРµСЃРєСЂРёРїС‚РѕСЂ С„РѕСЂРјС‹ вЂ” Р·Р° РєРѕРґРѕРј, РІС‹СЂР°РІРЅРµРЅ РЅР° 8 */
+    /* дескриптор формы — за кодом, выравнен на 8 */
     uint64_t insn_addr = (stub_base + w->n + 7) & ~(uint64_t)7;
-    memcpy(w->b + imm_off, &insn_addr, 8);      /* Р±СЌРјРїР°С‚С‡ mov-imm64  */
+    memcpy(w->b + imm_off, &insn_addr, 8);      /* бэмпатч mov-imm64  */
     memcpy(w->b + (size_t)(insn_addr - stub_base), &s->d, sizeof(tnp_insn));
     size_t end_off = (size_t)(insn_addr - stub_base) + sizeof(tnp_insn);
     if (w->n < end_off) w->n = end_off;
 }
 
-/* в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ РЅР°С‚РёРІРЅС‹Рµ СЃС‚Р°Р±С‹ в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ */
+/* ──────────── нативные стабы ──────────── */
 
-/* TZCNT/LZCNT; РІРѕР·РІСЂР°С‰Р°РµС‚ СЃРјРµС‰РµРЅРёРµ С‚РѕС‡РєРё РІС…РѕРґР° (0) */
+/* TZCNT/LZCNT; возвращает смещение точки входа (0) */
 static int emit_cnt_stub(wr_t *w, tnp_site *s, uint64_t base)
 {
     int dst = s->d.reg;
     if (s->d.opsize == 2) return -1;
-    if (dst == 4) return -1;                     /* rsp вЂ” РїР°С‚РѕР»РѕРіРёСЏ */
+    if (dst == 4) return -1;                     /* rsp — патология */
     int scratch = (dst == 10) ? 11 : 10;
-    int size = s->d.opsize;                      /* Р±Р°Р№С‚С‹ 4/8 */
-    int wb = size * 8;                           /* Р±РёС‚С‹ */
+    int size = s->d.opsize;                      /* байты 4/8 */
+    int wb = size * 8;                           /* биты */
     emit_sub_rsp(w);
     emit_push(w, scratch);
     emit_load(w, scratch, &s->d, size, base);   /* scratch = src    */
     emit_bsf(w, dst, scratch, size, s->d.form == TNP_F_LZCNT);
     size_t jnz = emit_jcc_rel8(w, 5 /*NZ*/);
-    /* cold: src==0 в†’ dst = width(РІ Р±РёС‚Р°С…); ZF=0, CF=1 */
+    /* cold: src==0 → dst = width(в битах); ZF=0, CF=1 */
     emit_mov_imm(w, dst, size, (uint32_t)wb);
-    emit_bsf(w, scratch, dst, size, 0);         /* ZF=0, С„Р»Р°РіРё РѕР±РЅСѓР»РµРЅС‹ */
+    emit_bsf(w, scratch, dst, size, 0);         /* ZF=0, флаги обнулены */
     emit_flag_fix(w, 0, 1);
     size_t jdone = emit_jmp_rel8(w);           /* jmp done */
     /* hot */
     size_t hot = w->n;
     if (s->d.form == TNP_F_LZCNT) {
-        /* dst = -(bsr) + (width-1): neg Рё add СЃ REX.W РїСЂРё 64 Р±РёС‚ */
+        /* dst = -(bsr) + (width-1): neg и add с REX.W при 64 бит */
         uint8_t r = rex(size == 8, 0, 0, dst >= 8);
         if (r) e8(w, r);
         e8(w, 0xF7); e8(w, 0xD8 | (dst & 7));   /* neg dst */
@@ -493,20 +570,20 @@ static int emit_cnt_stub(wr_t *w, tnp_site *s, uint64_t base)
     return 0;
 }
 
-/* POPCNT: SWAR + С„Р»Р°РіРѕРІС‹Р№ С„РёРєСЃ; РІС…РѕРґ = +0x20 (РєРѕРЅСЃС‚Р°РЅС‚С‹ РІ РЅР°С‡Р°Р»Рµ) */
+/* POPCNT: SWAR + флаговый фикс; вход = +0x20 (константы в начале) */
 static int emit_popcnt_stub(wr_t *w, tnp_site *s, uint64_t base)
 {
     int dst = s->d.reg;
     if (s->d.opsize == 2) return -1;
     if (dst == 4 || dst == 10 || dst == 11) return -1;
     int size = s->d.opsize;
-    /* РєРѕРЅСЃС‚Р°РЅС‚С‹ вЂ” РІ РЅР°С‡Р°Р»Рµ СЃС‚Р°Р±Р° (rip-rel) */
+    /* константы — в начале стаба (rip-rel) */
     size_t k55 = w->n; e64(w, 0x5555555555555555ull);
     size_t k33 = w->n; e64(w, 0x3333333333333333ull);
     size_t k0f = w->n; e64(w, 0x0F0F0F0F0F0F0F0Full);
     size_t k01 = w->n; e64(w, 0x0101010101010101ull);
-    size_t entry = w->n;                         /* С‚РѕС‡РєР° РІС…РѕРґР°    */
-    emit_sub_rsp(w);                             /* red zone РѕР±С…РѕРґ */
+    size_t entry = w->n;                         /* точка входа    */
+    emit_sub_rsp(w);                             /* red zone обход */
     emit_push(w, 10); emit_push(w, 11);
     emit_load(w, 10, &s->d, size, base);        /* r10 = v */
     emit_mov_rr(w, 11, 10, 8);
@@ -533,7 +610,7 @@ static int emit_popcnt_stub(wr_t *w, tnp_site *s, uint64_t base)
     e8(w, 0x4C); e8(w, 0x0F); e8(w, 0xAF); e8(w, 0x15);
     e32(w, (uint32_t)((int64_t)(base + k01) - (int64_t)(base + w->n + 4)));
     emit_shr(w, 10, 8, 56);
-    emit_mov_rr(w, dst, 10, size);              /* 32-Р±РёС‚: РЅСѓР»-СЂР°СЃС€РёСЂ. */
+    emit_mov_rr(w, dst, 10, size);              /* 32-бит: нул-расшир. */
     emit_bsf(w, 11, dst, size, 0);              /* ZF=(dst==0) */
     emit_flag_fix(w, 1, 0);
     emit_pop(w, 11); emit_pop(w, 10);
@@ -553,7 +630,7 @@ static int emit_movbe_stub(wr_t *w, tnp_site *s, uint64_t base)
         emit_jmp_rel32(w, base, s->pc + s->d.len);
         return -1;
     }
-    /* store: РЅСѓР¶РµРЅ СЃРєСЂСЌС‡ РЅРµ РёР· {src, base, index} */
+    /* store: нужен скрэч не из {src, base, index} */
     int src = s->d.reg;
     if (src == 4) return -1;
     int scratch = -1;
@@ -574,29 +651,29 @@ static int emit_movbe_stub(wr_t *w, tnp_site *s, uint64_t base)
     return 0;
 }
 
-/* CRC32: С‚Р°Р±Р»РёС‡РЅРѕ, С„Р»Р°РіРё РїРѕР»РЅРѕСЃС‚СЊСЋ СЃРѕС…СЂР°РЅРµРЅС‹ (pushfq/popfq) */
+/* CRC32: таблично, флаги полностью сохранены (pushfq/popfq) */
 static int emit_crc32_stub(wr_t *w, tnp_site *s, uint64_t base)
 {
     int dst = s->d.reg;
     int sb = s->d.srcsize;
     if (dst == 0 || dst == 4 || dst == 10 || dst == 11) return -1;
-    if (s->d.rm_is_reg && s->d.rm_reg == 0) return -1;   /* rax = С‚Р°Р±Р»РёС†Р° */
+    if (s->d.rm_is_reg && s->d.rm_reg == 0) return -1;   /* rax = таблица */
     emit_sub_rsp(w);
     e8(w, 0x9C);                                /* pushfq */
     emit_push(w, 0); emit_push(w, 10); emit_push(w, 11);
-    /* rax = С‚Р°Р±Р»РёС†Р° */
+    /* rax = таблица */
     e8(w, 0x48); e8(w, 0xB8);
     e64(w, (uint64_t)(uintptr_t)tnp_crc32c_table());
     emit_load(w, 11, &s->d, sb, base);          /* r11 = src */
     for (int k = 0; k < sb; k++) {
-        emit_movzx_r8(w, 10, 11);               /* r10d = Р±Р°Р№С‚ k */
-        /* r10 = r10 ^ crc: РџР РРЃРњРќРРљ r10 (reg=dst, rm=r10) вЂ”
-         * Р°РєРєСѓРјСѓР»СЏС‚РѕСЂ dst РЅРµ С‚СЂРѕРіР°РµРј РґРѕ shr!                     */
+        emit_movzx_r8(w, 10, 11);               /* r10d = байт k */
+        /* r10 = r10 ^ crc: ПРИЁМНИК r10 (reg=dst, rm=r10) —
+         * аккумулятор dst не трогаем до shr!                     */
         emit_xor32(w, dst, 10);
-        emit_movzx_r8(w, 10, 10);               /* РёРЅРґРµРєСЃ */
+        emit_movzx_r8(w, 10, 10);               /* индекс */
         /* mov r10d, [rax + r10*4] */
         e8(w, 0x46); e8(w, 0x8B); e8(w, 0x14); e8(w, 0x90);
-        emit_shr(w, dst, 4, 8);                 /* crc >>= 8 (32-Р±РёС‚ С€Р°Рі) */
+        emit_shr(w, dst, 4, 8);                 /* crc >>= 8 (32-бит шаг) */
         /* xor dstd, r10d */
         {
             uint8_t r = rex(0, 10 >= 8, 0, dst >= 8);
@@ -604,7 +681,7 @@ static int emit_crc32_stub(wr_t *w, tnp_site *s, uint64_t base)
             e8(w, 0x31);
             e8(w, 0xC0 | ((10 & 7) << 3) | (dst & 7));
         }
-        if (k + 1 < sb) emit_shr(w, 11, 8, 8);  /* СЃР»РµРґСѓСЋС‰РёР№ Р±Р°Р№С‚ */
+        if (k + 1 < sb) emit_shr(w, 11, 8, 8);  /* следующий байт */
     }
     emit_pop(w, 11); emit_pop(w, 10); emit_pop(w, 0);
     e8(w, 0x9D);                                /* popfq */
@@ -613,118 +690,14 @@ static int emit_crc32_stub(wr_t *w, tnp_site *s, uint64_t base)
     return 0;
 }
 
-/* в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ CPUID-С‚СЂР°РјРїР»РёРЅ (B-2051) в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ
- * Р—Р°РјРµРЅСЏРµС‚ in-context-СЌРјСѓР»СЏС†РёСЋ CPUID РІ VEH (РґРёР°РіРЅРѕР· B-2050: РїСЂР°РІРєР°
- * CONTEXT РґРµСЂР¶Р°С‚РµР»СЏ Zig GPA-РјСѓС‚РµРєСЃР° в†’ СЃР°РјРѕРґРµРґР»РѕРє bun 1.4.x; NOCPUID
- * С‡РёСЃС‚, 13.8K TZCNT-СЃС‚Р°Р±РѕРІ OK). Р’С…РѕРґ вЂ” RIP-redirect РёР· Р»РѕРІСѓС€РєРё:
- * РѕР±СЂР°Р±РѕС‚С‡РёРє СЃС‚Р°РІРёС‚ Rip = СЃС‚Р°Р± Рё Р’РЎР• СЂРµРіРёСЃС‚СЂС‹ РѕСЃС‚Р°СЋС‚СЃСЏ
- * РїСЂРёРєР»Р°РґРЅС‹РјРё. РЎС‚Р°Р±:
- *   1) РѕР±С…РѕРґРёС‚ red zone (sub 0x88), СЃС‚СЂРѕРёС‚ rbp-РєР°РґСЂ (РєР°Рє generic),
- *      СЃРѕС…СЂР°РЅСЏРµС‚ Р’РЎР• 16 GPR + 16 XMM + С„Р»Р°РіРё;
- *   2) РІС‹СЂР°РІРЅРёРІР°РµС‚ RSP РїРѕ ABI (and -16), cld, СЃРЅРёРјР°РµС‚ 0x30
- *      (С‚РµРЅСЊ Win 0x20 + Р±СѓС„РµСЂ out[4] 0x10);
- *   3) РіСЂСѓР·РёС‚ Р°СЂРіСѓРјРµРЅС‚С‹ РР— РєР°РґСЂР° (leaf = app-RAX, sub = app-RCX),
- *      РІС‹Р·С‹РІР°РµС‚ tnp_cpuid_trap_helper(buf);
- *   4) СЂР°Р·РіСЂСѓР¶Р°РµС‚ buf РІ RAX/RBX/RCX/RDX (РЅСѓР»СЊ-СЂР°СЃС€РёСЂРµРЅРёРµ 32 Р±РёС‚ вЂ”
- *      С‚РѕС‡РЅР°СЏ СЃРµРјР°РЅС‚РёРєР° CPUID), РІРѕСЃСЃС‚Р°РЅР°РІР»РёРІР°РµС‚ РІСЃС‘ РѕСЃС‚Р°Р»СЊРЅРѕРµ,
- *      jmp РЅР° site+2.
- * РќРµСЃРѕС…СЂР°РЅС‘РЅРЅС‹Рµ СЂРµРіРёСЃС‚СЂС‹: С‚РѕР»СЊРєРѕ С‡РµС‚С‹СЂРµ РІС‹С…РѕРґР° CPUID. Р¤Р»Р°РіРё вЂ”
- * pushfq/popfq: СЂРµР°Р»СЊРЅС‹Р№ CPUID С„Р»Р°РіРё РЅРµ РјРµРЅСЏРµС‚.                  */
-static int emit_cpu_stub(wr_t *w, tnp_site *s, uint64_t base)
-{
-    const int64_t FR = -0x188;                  /* Р±Р°Р·Р° РєР°РґСЂР° РѕС‚ rbp  */
-    emit_sub_rsp(w);                            /* РѕР±РѕР№С‚Рё red zone    */
-    e8(w, 0x55);                                /* push rbp           */
-    e8(w, 0x48); e8(w, 0x89); e8(w, 0xE5);      /* mov rbp, rsp       */
-    e8(w, 0x48); e8(w, 0x81); e8(w, 0xEC); e32(w, 0x188); /* sub rsp */
-    /* СЃРѕС…СЂР°РЅРёС‚СЊ 16 GPR: mov [rbp+d32], reg (rax/rcx вЂ” РІС…РѕРґС‹, С‡РёС‚Р°РµРј
-     * РёС… РїРѕС‚РѕРј РёР· РєР°РґСЂР°; rbx/rdx вЂ” РІС‹С…РѕРґС‹, РєР°РґСЂ РґР»СЏ РЅРёС… РЅРµ РЅСѓР¶РµРЅ,
-     * СЃРѕС…СЂР°РЅСЏРµРј РµРґРёРЅРѕРѕР±СЂР°Р·РЅРѕ)                                      */
-    for (int i = 0; i < 16; i++) {
-        uint8_t r = rex(1, i >= 8, 0, 0);
-        e8(w, r); e8(w, 0x89);
-        e8(w, 0x85 | ((i & 7) << 3));
-        e32(w, (uint32_t)(FR + i * 8));
-    }
-    /* gpr[5] (rbp) = app-rbp: mov rax,[rbp]; mov [rbp-0x160],rax */
-    e8(w, 0x48); e8(w, 0x8B); e8(w, 0x45); e8(w, 0x00);
-    e8(w, 0x48); e8(w, 0x89); e8(w, 0x85); e32(w, (uint32_t)(FR + 5 * 8));
-    /* gpr[4] (rsp) = app-rsp = rbp+0x90 (0x88 sub + СЃР»РѕС‚ push rbp) */
-    e8(w, 0x48); e8(w, 0x8D); e8(w, 0x85); e32(w, 0x90);
-    e8(w, 0x48); e8(w, 0x89); e8(w, 0x85); e32(w, (uint32_t)(FR + 4 * 8));
-    /* СЃРѕС…СЂР°РЅРёС‚СЊ 16 XMM: movdqu [rbp+d32], xmm (C-С…РµР»РїРµСЂ РІРѕР»РµРЅ
-     * РёСЃРїРѕР»СЊР·РѕРІР°С‚СЊ xmm: memcpy/СЃРїРёР»Р»С‹ РєРѕРјРїРёР»СЏС‚РѕСЂР°)                 */
-    for (int i = 0; i < 16; i++) {
-        e8(w, 0xF3);
-        if (i >= 8) e8(w, 0x44);                 /* REX СЃС‚СЂРѕРіРѕ РїРѕСЃР»РµРґРЅРёРј */
-        e8(w, 0x0F); e8(w, 0x7F);
-        e8(w, 0x85 | ((i & 7) << 3));
-        e32(w, (uint32_t)(FR + 0x80 + i * 16));
-    }
-    /* С„Р»Р°РіРё: pushfq; pop [rbp-8] вЂ” СЂРµР°Р»СЊРЅС‹Р№ CPUID С„Р»Р°РіРё РЅРµ РјРµРЅСЏРµС‚,
-     * РЅРѕ call/Р°СЂРі-Р·Р°РіСЂСѓР·РєР° СЃС‚Р°Р±Р° РѕР±СЏР·Р°РЅС‹ РёС… РЅРµ С‚СЂРѕРіР°С‚СЊ              */
-    e8(w, 0x9C);
-    e8(w, 0x8F); e8(w, 0x85); e32(w, (uint32_t)(FR + 0x180));
-    /* РІС‹СЂР°РІРЅРёРІР°РЅРёРµ РїРѕРґ ABI + cld (DF РјРѕРі Р±С‹С‚СЊ 1 Сѓ РїСЂРёР»РѕР¶РµРЅРёСЏ)      */
-    e8(w, 0x48); e8(w, 0x83); e8(w, 0xE4); e8(w, 0xF0); /* and rsp,-16 */
-    e8(w, 0xFC);                                /* cld                */
-    e8(w, 0x48); e8(w, 0x83); e8(w, 0xEC); e8(w, 0x30); /* sub rsp,0x30:
-                                                   buf 0x10 + С‚РµРЅСЊ 0x20 */
-    /* Р°СЂРіСѓРјРµРЅС‚С‹ РёР· РєР°РґСЂР° (rbp-РѕС‚РЅРѕСЃРёС‚РµР»СЊРЅРѕ вЂ” rsp СѓР¶Рµ СЃРґРІРёРЅСѓС‚):
-     *   leaf = app-RAX = [rbp+FR+0], sub = app-RCX = [rbp+FR+8]     */
-#if defined(_WIN32)
-    e8(w, 0x48); e8(w, 0x8B); e8(w, 0x8D); e32(w, (uint32_t)FR);        /* mov rcx,[..] */
-    e8(w, 0x48); e8(w, 0x8B); e8(w, 0x95); e32(w, (uint32_t)(FR + 8));  /* mov rdx,[..] */
-    e8(w, 0x49); e8(w, 0x89); e8(w, 0xE0);                              /* mov r8,rsp   */
-#else
-    e8(w, 0x48); e8(w, 0x8B); e8(w, 0xBD); e32(w, (uint32_t)FR);        /* mov rdi,[..] */
-    e8(w, 0x48); e8(w, 0x8B); e8(w, 0xB5); e32(w, (uint32_t)(FR + 8));  /* mov rsi,[..] */
-    e8(w, 0x48); e8(w, 0x89); e8(w, 0xE2);                              /* mov rdx,rsp  */
-#endif
-    e8(w, 0x48); e8(w, 0xB8); e64(w, (uint64_t)(uintptr_t)tnp_cpuid_trap_helper);
-    e8(w, 0xFF); e8(w, 0xD0);                   /* call rax          */
-    /* РІС‹С…РѕРґС‹ РёР· buf (rsp-relative, Р”Рћ СЃРЅСЏС‚РёСЏ): РЅСѓР»СЊ-СЂР°СЃС€РёСЂРµРЅРёРµ 32 вЂ”
-     * С‚РѕС‡РЅР°СЏ СЃРµРјР°РЅС‚РёРєР° Р·Р°РїРёСЃРё CPUID РІ RAX/RBX/RCX/RDX              */
-    e8(w, 0x8B); e8(w, 0x04); e8(w, 0x24);                          /* mov eax,[rsp]   */
-    e8(w, 0x8B); e8(w, 0x5C); e8(w, 0x24); e8(w, 0x04);             /* mov ebx,[rsp+4] */
-    e8(w, 0x8B); e8(w, 0x4C); e8(w, 0x24); e8(w, 0x08);             /* mov ecx,[rsp+8] */
-    e8(w, 0x8B); e8(w, 0x54); e8(w, 0x24); e8(w, 0x0C);             /* mov edx,[rsp+12]*/
-    e8(w, 0x48); e8(w, 0x83); e8(w, 0xC4); e8(w, 0x30); /* add rsp,0x30 */
-    /* РІРѕСЃСЃС‚Р°РЅРѕРІРёС‚СЊ GPR РљР РћРњР• РІС‹С…РѕРґРѕРІ CPUID (0=rax 1=rcx 2=rdx 3=rbx)
-     * Рё rsp/rbp (4/5 вЂ” РєР°Рє generic: СЏРєРѕСЂСЊ РЅСѓР¶РµРЅ РґРѕ РєРѕРЅС†Р°)          */
-    for (int i = 6; i < 16; i++) {
-        uint8_t r = rex(1, i >= 8, 0, 0);
-        e8(w, r); e8(w, 0x8B);
-        e8(w, 0x85 | ((i & 7) << 3));
-        e32(w, (uint32_t)(FR + i * 8));
-    }
-    /* РІРѕСЃСЃС‚Р°РЅРѕРІРёС‚СЊ XMM */
-    for (int i = 0; i < 16; i++) {
-        e8(w, 0xF3);
-        if (i >= 8) e8(w, 0x44);                 /* REX СЃС‚СЂРѕРіРѕ РїРѕСЃР»РµРґРЅРёРј */
-        e8(w, 0x0F); e8(w, 0x6F);
-        e8(w, 0x85 | ((i & 7) << 3));
-        e32(w, (uint32_t)(FR + 0x80 + i * 16));
-    }
-    /* С„Р»Р°РіРё: push [rbp-8]; popfq */
-    e8(w, 0xFF); e8(w, 0xB5); e32(w, (uint32_t)(FR + 0x180));
-    e8(w, 0x9D);
-    e8(w, 0x48); e8(w, 0x89); e8(w, 0xEC);      /* mov rsp, rbp       */
-    /* app-rbp вЂ” РџРћРЎР›Р•Р”РќРРњ: mov rbp,[rbp-0x160] (С‡С‚РµРЅРёРµ РґРѕ Р·Р°РїРёСЃРё) */
-    e8(w, 0x48); e8(w, 0x8B); e8(w, 0xAD); e32(w, (uint32_t)(FR + 5 * 8));
-    /* РІРµСЂРЅСѓС‚СЊ rsp: sub 0x88 + Р±СЂРѕС€РµРЅРЅС‹Р№ СЃР»РѕС‚ push rbp = +0x90 */
-    e8(w, 0x48); e8(w, 0x8D); e8(w, 0xA4); e8(w, 0x24); e32(w, 0x90);
-    emit_jmp_rel32(w, base, s->pc + s->d.len);
-    return 0;
-}
 
-/* РґР°РјРї СЃС‚Р°Р±Р° РІ РјРѕРјРµРЅС‚ РіРµРЅРµСЂР°С†РёРё (PASS_TNP_DUMP=С„Р°Р№Р»): РґРѕРїРёСЃС‹РІР°РµС‚
- * [32-Р±Р°Р№С‚РЅС‹Р№ Р·Р°РіРѕР»РѕРІРѕРє: pc, stub, form, len][Р±Р°Р№С‚С‹ СЃС‚Р°Р±Р°].
- * РўРѕР»СЊРєРѕ СЃРёСЃРєРѕР»Р»С‹ open/write вЂ” Р±РµР·РѕРїР°СЃРЅРѕ РІРЅСѓС‚СЂРё Р»РѕРІСѓС€РєРё.          */
+/* дамп стаба в момент генерации (PASS_TNP_DUMP=файл): дописывает
+ * [32-байтный заголовок: pc, stub, form, len][байты стаба].
+ * Только сисколлы open/write — безопасно внутри ловушки.          */
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
-static int tnp_dump_fd = -2;             /* -2 = РЅРµ РїСЂРѕРІРµСЂСЏР»Рё */
+static int tnp_dump_fd = -2;             /* -2 = не проверяли */
 static void tnp_dump_stub(uintptr_t pc, uintptr_t stub, int form,
                           const uint8_t *bytes, size_t n)
 {
@@ -743,14 +716,14 @@ static void tnp_dump_stub(uintptr_t pc, uintptr_t stub, int form,
                           const uint8_t *bytes, size_t n) { (void)pc; (void)stub; (void)form; (void)bytes; (void)n; }
 #endif
 
-/* в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ РґРёСЃРїРµС‚С‡РµСЂ РіРµРЅРµСЂР°С†РёРё в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ */
-extern const tnp_cfg_t *tnp_cfg_ptr(void);      /* РёР· tnp_core.c */
+/* ──────────── диспетчер генерации ──────────── */
+extern const tnp_cfg_t *tnp_cfg_ptr(void);      /* из tnp_core.c */
 extern void tnp_stat_add_native(void);
 extern void tnp_stat_add_generic(void);
 
-/* РєР»Р°СЃСЃ relocated-РёРЅСЃС‚СЂСѓРєС†РёРё: 0 = РєР°Рє РµСЃС‚СЊ; 1 = РІРµС‚РІР»РµРЅРёРµ (РїРµСЂРµРєРѕРґРёСЂРѕРІР°С‚СЊ
- * РІ rel32 СЃ РЅРѕРІС‹Рј СЃРјРµС‰РµРЅРёРµРј); -1 = СЂРµР»РѕРєР°С†РёСЏ РЅРµРІРѕР·РјРѕР¶РЅР° (rip-relative,
- * РЅРµСЂР°СЃРїРѕР·РЅР°РЅРЅР°СЏ С„РѕСЂРјР°)                                                  */
+/* класс relocated-инструкции: 0 = как есть; 1 = ветвление (перекодировать
+ * в rel32 с новым смещением); -1 = релокация невозможна (rip-relative,
+ * нераспознанная форма)                                                  */
 static int tnp_reloc_classify(const uint8_t *ins, int l)
 {
     int i = 0;
@@ -768,7 +741,7 @@ static int tnp_reloc_classify(const uint8_t *ins, int l)
             op2 == 0x31 || op2 == 0x32 || op2 == 0x33 ||
             op2 == 0xA0 || op2 == 0xA1 || op2 == 0xA2 ||
             op2 == 0xA3 || op2 == 0xA8 || op2 == 0xA9 ||
-            op2 == 0xAA) return 0;                        /* Р±РµР· ModRM    */
+            op2 == 0xAA) return 0;                        /* без ModRM    */
         int m = i + 2;
         if (m >= l) return -1;
         uint8_t mm = ins[m];
@@ -788,8 +761,8 @@ static int tnp_reloc_classify(const uint8_t *ins, int l)
     return 0;
 }
 
-/* РЅРѕРІР°СЏ РїРѕР·РёС†РёСЏ relocated-РёРЅСЃС‚СЂСѓРєС†РёРё idx: РІРѕР·РІСЂР°С‰Р°РµС‚ СЃРјРµС‰РµРЅРёРµ РІ С‚СЂР°РјРїР»РёРЅРµ,
- * РїРµСЂРµРєРѕРґРёСЂСѓСЏ РІРµС‚РІР»РµРЅРёСЏ. orig_addr вЂ” Р°РґСЂРµСЃ РёРЅСЃС‚СЂСѓРєС†РёРё РІ РёСЃС…РѕРґРЅРѕРј РѕР±СЂР°Р·Рµ.  */
+/* новая позиция relocated-инструкции idx: возвращает смещение в трамплине,
+ * перекодируя ветвления. orig_addr — адрес инструкции в исходном образе.  */
 static void emit_reloc_insn(wr_t *w, const uint8_t *ins, int l, int cls,
                             uint64_t orig_addr, uint64_t tramp_base)
 {
@@ -802,7 +775,7 @@ static void emit_reloc_insn(wr_t *w, const uint8_t *ins, int l, int cls,
            ins[opc_i] == 0x67 || (ins[opc_i] >= 0x40 && ins[opc_i] <= 0x4F))
         opc_i++;
     uint8_t op = ins[opc_i];
-    if (op == 0x0F) {                       /* 0F 8x rel32: РґР»РёРЅР° С‚Р° Р¶Рµ     */
+    if (op == 0x0F) {                       /* 0F 8x rel32: длина та же     */
         for (int i = 0; i < l; i++) e8(w, ins[i]);
         uint32_t disp;
         memcpy(&disp, ins + l - 4, 4);
@@ -811,7 +784,7 @@ static void emit_reloc_insn(wr_t *w, const uint8_t *ins, int l, int cls,
         memcpy(w->b + w->n - 4, &nd, 4);
         return;
     }
-    if (op == 0xE8 || op == 0xE9) {         /* rel32: РґР»РёРЅР° С‚Р° Р¶Рµ           */
+    if (op == 0xE8 || op == 0xE9) {         /* rel32: длина та же           */
         for (int i = 0; i < l; i++) e8(w, ins[i]);
         uint32_t disp;
         memcpy(&disp, ins + l - 4, 4);
@@ -820,7 +793,7 @@ static void emit_reloc_insn(wr_t *w, const uint8_t *ins, int l, int cls,
         memcpy(w->b + w->n - 4, &nd, 4);
         return;
     }
-    /* jcc rel8 (70..7F, EB) в†’ РїРµСЂРµРєРѕРґРёСЂРѕРІР°С‚СЊ РІ rel32                   */
+    /* jcc rel8 (70..7F, EB) → перекодировать в rel32                   */
     if (op >= 0x70 && op <= 0x7F) {
         int64_t disp8 = (int8_t)ins[l - 1];
         target = orig_addr + (uint64_t)l + disp8;
@@ -829,7 +802,7 @@ static void emit_reloc_insn(wr_t *w, const uint8_t *ins, int l, int cls,
         e32(w, nd);
         return;
     }
-    if (op == 0xEB) {                       /* jmp rel8 в†’ jmp rel32         */
+    if (op == 0xEB) {                       /* jmp rel8 → jmp rel32         */
         int64_t disp8 = (int8_t)ins[l - 1];
         target = orig_addr + (uint64_t)l + disp8;
         e8(w, 0xE9);
@@ -837,18 +810,20 @@ static void emit_reloc_insn(wr_t *w, const uint8_t *ins, int l, int cls,
         e32(w, nd);
         return;
     }
-    for (int i = 0; i < l; i++) e8(w, ins[i]);   /* РЅРµРїРѕРЅСЏС‚РЅРѕРµ вЂ” РєР°Рє РµСЃС‚СЊ  */
+    for (int i = 0; i < l; i++) e8(w, ins[i]);   /* непонятное — как есть  */
 }
 
 static int emit_cpuid_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
 {
     uint8_t reloc[16];
     int rcls[8], roff[8], rlen[8], rcount = 0;
+    int trace = tnp_trace_on();          /* PASS_TNP_CPUID_TRACE: кольцо  */
+    int spin = tnp_spin_count();         /* PASS_TNP_CPUID_SPIN: замедлитель */
     const uint8_t *p = (const uint8_t *)(s->pc + 2);
-    /* СЃРѕСЃРµРґРЅРёР№ СЃР°Р№С‚ РІРЅСѓС‚СЂРё РѕРєРЅР° в†’ РѕС‚РєР°Р· (СЂРµР»РѕРєР°С†РёСЏ С‡СѓР¶РѕРіРѕ ud2)         */
+    /* соседний сайт внутри окна → отказ (релокация чужого ud2)         */
     for (uintptr_t q = s->pc + 2; q < s->pc + 6; q++)
         if (tnp_site_lookup(q) != NULL) return 0;
-    /* РЅР°РєРѕРїРёС‚СЊ Р¦Р•Р›Р«Р• РёРЅСЃС‚СЂСѓРєС†РёРё, РїРѕРєР° РѕРєРЅРѕ (2+total) РЅРµ СЃС‚Р°РЅРµС‚ в‰Ґ5      */
+    /* накопить ЦЕЛЫЕ инструкции, пока окно (2+total) не станет ≥5      */
     int total = 2, rn = 0;
     while (total < 5 && rcount < 8) {
         int l = tnp_insn_len(p + rn, p + rn + 16);
@@ -863,16 +838,63 @@ static int emit_cpuid_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
     *window = total;
 
     e8(w, 0x41); e8(w, 0x52);            /* push r10                     */
-    e8(w, 0x41); e8(w, 0x89); e8(w, 0xC2);     /* mov r10d,eax (Р›Р•РђР¤ вЂ”
-                                     * РґРѕ cpuid: cpuid Р·Р°С‚РёСЂР°РµС‚ EAX!)  */
-    e8(w, 0x9C);                         /* pushfq вЂ” Р Р•РђР›Р¬РќР«Р™ CPUID РЎРћРҐР Рђ-
-                                     * РќРЇР•Рў EFLAGS (РЅРµСЃРјРѕС‚СЂСЏ РЅР° В«unde-
-                                     * finedВ»), РєРѕРјРїРёР»СЏС‚РѕСЂС‹ (Zig) РєР»Р°РґСѓС‚
-                                     * cmov/cmovs РџРћРЎР›Р• cpuid СЃ С„Р»Р°РіР°РјРё
-                                     * Р”Рћ РЅРµРіРѕ вЂ” РґРёСЃРїРµС‚С‡РµСЂ Рё РјР°СЃРєРё РЅРёР¶Рµ
-                                     * РѕР±СЏР·Р°РЅС‹ РЅРµ РјРµРЅСЏС‚СЊ С„Р»Р°РіРё РїСЂРёР»РѕР¶РµРЅРёСЏ */
-    e8(w, 0x0F); e8(w, 0xA2);            /* cpuid (С‡РµСЃС‚РЅС‹Р№, РІ РїСѓР»Рµ)      */
-    /* РґРёСЃРїРµС‚С‡РµСЂ Р»РёСЃС‚СЊРµРІ РџРћ РљРћРџРР leaf (r10d), РЅРµ РїРѕ РІС‹С…РѕРґСѓ cpuid       */
+    e8(w, 0x41); e8(w, 0x53);            /* push r11 — скретч (трейс/саблиф) */
+    if (!trace) {
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0xC2); /* mov r10d,eax (ЛЕАФ —
+                                     * до cpuid: cpuid затирает EAX!)  */
+    }
+    e8(w, 0x9C);                         /* pushfq — РЕАЛЬНЫЙ CPUID СОХРА-
+                                     * НЯЕТ EFLAGS (несмотря на «unde-
+                                     * fined»), компиляторы (Zig) кладут
+                                     * cmov/cmovs ПОСЛЕ cpuid с флагами
+                                     * ДО него — диспетчер и маски ниже
+                                     * обязаны не менять флаги приложения */
+    /* ── B-2055: след CPUID в кольцевой буфер (PASS_TNP_CPUID_TRACE) ──
+     * Чистый асм, флаги свободны (окно pushfq/popfq), регистры:
+     *   rax/rcx — входы cpuid (leaf/sub, НЕ трогаем до cpuid);
+     *   rbx/rdx — выходы cpuid (их прикладные значения всё равно
+     *             затираются cpuid — свобода до cpuid);
+     *   r10/r11 — сохранены push/pop выше.                          */
+    if (trace) {
+        e8(w, 0x49); e8(w, 0xBA);                    /* movabs r10, ring  */
+        e64(w, (uint64_t)(uintptr_t)tnp_trace_ring);
+        e8(w, 0x49); e8(w, 0xBB);                    /* movabs r11, cnt   */
+        e64(w, (uint64_t)(uintptr_t)&tnp_trace_cnt);
+        e8(w, 0x41); e8(w, 0x8B); e8(w, 0x1B);       /* mov ebx,[r11]     */
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0x04);       /* mov [r10+rbx*8],  */
+        e8(w, 0xDA);                                 /*      eax (leaf)   */
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0x4C);       /* mov [r10+rbx*8+4],*/
+        e8(w, 0xDA); e8(w, 0x04);                    /*      ecx (sub)    */
+        e8(w, 0x8D); e8(w, 0x53); e8(w, 0x01);       /* lea edx,[rbx+1]   */
+        e8(w, 0x81); e8(w, 0xE2);                    /* and edx,RING-1    */
+        e32(w, TNP_TRACE_RING - 1);
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0x13);       /* mov [r11],edx     */
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0xC2);       /* mov r10d,eax —
+                                     * перезагрузка ЛЕАФА диспетчеру   */
+    }
+    /* ── B-2055: deliberate-замедлитель пути детекта (A/B гонки) ──
+     * PASS_TNP_CPUID_SPIN=N: каждый CPUID-вызов тратит N итераций
+     * пустого цикла (rdx — выход cpuid, свобода до cpuid; флаги
+     * восстановятся popfq). Порядок/значения не меняет.            */
+    if (spin > 0) {
+        e8(w, 0xBA); e32(w, (uint32_t)spin);         /* mov edx,imm32     */
+        e8(w, 0x85); e8(w, 0xD2);                    /* test edx,edx      */
+        size_t js = w->n; e8(w, 0x74); e8(w, 0);     /* je skip (js..js+1)*/
+        size_t lb = w->n;                            /* метка L: sub тут  */
+        e8(w, 0x83); e8(w, 0xEA); e8(w, 0x01);       /* L: sub edx,1      */
+        e8(w, 0x75);                                 /* jnz L             */
+        e8(w, (uint8_t)(int8_t)(lb - (w->n + 1)));   /* rel8 = L - next   */
+        w->b[js + 1] = (uint8_t)(w->n - (js + 2));   /* je → за цикл      */
+    }
+    /* саблиф → r11d (СОХРАНЁННЫЙ push/pop регистр — cpuid его
+     * НЕ трогает!). B-2055: первая попытка — через EBX — повторила
+     * класс ошибки B-2053 (EBX/ECX/EDX = выходы cpuid, затираются);
+     * живой прототип int3-пробником: на входе диспетчера после cpuid
+     * rbx/rcx/rdx = ВЫХОДЫ, саблиф мёртв. Только r10 (leaf) и r11
+     * (саблиф) переживают cpuid.                                   */
+    e8(w, 0x41); e8(w, 0x89); e8(w, 0xCB);           /* mov r11d,ecx      */
+    e8(w, 0x0F); e8(w, 0xA2);            /* cpuid (честный, в пуле)      */
+    /* диспетчер листьев ПО КОПИИ leaf (r10d), не по выходу cpuid       */
     e8(w, 0x41); e8(w, 0x81); e8(w, 0xFA); e32(w, 1);   /* cmp r10d,1   */
     size_t j1 = w->n; e8(w, 0x74); e8(w, 0);   /* je L1                  */
     e8(w, 0x41); e8(w, 0x81); e8(w, 0xFA); e32(w, 7);   /* cmp r10d,7   */
@@ -888,8 +910,9 @@ static int emit_cpuid_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
     e8(w, 0x81); e8(w, 0xC9); e32(w, TNP_L1_ECX_EMU);
     size_t d2 = w->n; e8(w, 0xE9); e32(w, 0);
 
-    size_t L7 = w->n;                    /* L7: subleaf0 в†’ РЅСѓР»Рё          */
-    e8(w, 0x85); e8(w, 0xC9);            /* test ecx,ecx                 */
+    size_t L7 = w->n;                    /* L7: subleaf0 → нули          */
+    e8(w, 0x45); e8(w, 0x85); e8(w, 0xDB);     /* test r11d,r11d —
+                                     * СОХРАНЁННЫЙ саблиф (не выход!) */
     size_t jnz7 = w->n; e8(w, 0x75); e8(w, 0); /* jnz Ldone              */
     e8(w, 0x31); e8(w, 0xDB);            /* xor ebx,ebx                  */
     e8(w, 0x31); e8(w, 0xC9);            /* xor ecx,ecx                  */
@@ -898,36 +921,40 @@ static int emit_cpuid_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
 
     size_t L81 = w->n;                   /* L81: LZCNT on, EDX 16..31 =0 */
     e8(w, 0x83); e8(w, 0xC9); e8(w, 0x20);     /* or ecx,0x20            */
-    /* скретч через EBX (без REX — исключаем класс энкодинг-ошибок):
-     * leaf 0x80000001 EBX = резерв (0 на хосте, DR проходит raw) —
-     * после маски восстанавливаем xor'ом для бит-в-байт паритета      */
-    e8(w, 0xBB); e32(w, 0xFFFF0000);     /* mov ebx,0xFFFF0000           */
-    e8(w, 0xF7); e8(w, 0xD3);            /* not ebx                      */
-    e8(w, 0x21); e8(w, 0xDA);            /* and edx,ebx                  */
-    e8(w, 0x31); e8(w, 0xDB);            /* xor ebx,ebx (= DR raw EBX)   */
+    /* B-2055: маска EDX ПРЯМО (and edx,imm32 = 81 /4), БЕЗ скретча.
+     * Прежний вариант через EBX (mov imm/not/and/xor) имел ЛАТЕНТНУЮ
+     * дыру паритета: xor ebx,ebx занулял EBX, тогда как DR
+     * (emu_cpuid) и tnp_cpuid_spoof проходят EBX leaf 0x80000001
+     * RAW — при EBX хоста ≠ 0 витрина TNP-E9 расходилась бы с DR.
+     * ВАЖНО (поймано e2e-матрицей sandbox-хоста): маска — ~CLR
+     * (and edx,0x0000FFFF ЧИСТИТ 16..31, включая LM). Первый вариант
+     * правки «and edx, TNP_EXT_EDX_CLR» ИНВЕРТИРОВАЛ семантику
+     * (сохранял старшую половину!) — на Penryn это бы вернуло LM.   */
+    e8(w, 0x81); e8(w, 0xE2); e32(w, ~TNP_EXT_EDX_CLR); /* and edx,0x0000FFFF */
     size_t d4 = w->n; e8(w, 0xE9); e32(w, 0);
 
-    size_t LD = w->n;                    /* LD: XSAVE СЃРєСЂС‹С‚              */
+    size_t LD = w->n;                    /* LD: XSAVE скрыт              */
     e8(w, 0x31); e8(w, 0xC0);
     e8(w, 0x31); e8(w, 0xDB);
     e8(w, 0x31); e8(w, 0xC9);
     e8(w, 0x31); e8(w, 0xD2);
 
     size_t Ldone = w->n;
-    e8(w, 0x9D);                         /* popfq вЂ” РёСЃС…РѕРґРЅС‹Рµ С„Р»Р°РіРё РїСЂРёР»РѕР¶РµРЅРёСЏ */
+    e8(w, 0x9D);                         /* popfq — исходные флаги приложения */
+    e8(w, 0x41); e8(w, 0x5B);            /* pop r11 (LIFO: r11 до r10)   */
     e8(w, 0x41); e8(w, 0x5A);            /* pop r10                      */
-    /* СЂРµР»РѕРєР°С†РёСЏ РЅР°РєРѕРїР»РµРЅРЅС‹С… РёРЅСЃС‚СЂСѓРєС†РёР№ (РІРµС‚РІР»РµРЅРёСЏ РїРµСЂРµРєРѕРґРёСЂСѓСЋС‚СЃСЏ)      */
+    /* релокация накопленных инструкций (ветвления перекодируются)      */
     for (int i = 0; i < rcount; i++)
         emit_reloc_insn(w, reloc + roff[i], rlen[i], rcls[i],
                         (uint64_t)(uintptr_t)(s->pc + 2) + roff[i], base);
-    e8(w, 0xE9);                         /* jmp site+total (total СѓР¶Рµ
-                                         * РІРєР»СЋС‡Р°РµС‚ cpuid: 2+reloc)      */
+    e8(w, 0xE9);                         /* jmp site+total (total уже
+                                         * включает cpuid: 2+reloc)      */
     int64_t back = (int64_t)(s->pc + total) -
                    (int64_t)(base + w->n + 4);
     if (back > 0x7FFFFFFFll || back < -0x7FFFFFFFll) return 0;
     e32(w, (uint32_t)back);
 
-    /* С„РёРєСЃРїС‹ */
+    /* фикспы */
     w->b[j1 + 1] = (uint8_t)(L1 - (j1 + 2));
     w->b[j7 + 1] = (uint8_t)(L7 - (j7 + 2));
     w->b[j81 + 1] = (uint8_t)(L81 - (j81 + 2));
@@ -950,13 +977,13 @@ int tnp_write_cpuid_jmp_patch(tnp_site *s, int window)
     tnp_os_t *os = &tnp__os;
     volatile uint8_t *p = (volatile uint8_t *)s->pc;
     if (!os->code_writable(os, (void *)s->pc, window, 1)) return 0;
-    p[0] = 0xCC;                                /* Р°С‚РѕРјР°СЂРЅС‹Р№ int3       */
+    p[0] = 0xCC;                                /* атомарный int3       */
     TNP_BARRIER();
     memcpy((void *)(s->pc + 1), &(uint32_t){ (uint32_t)delta }, 4);
     TNP_BARRIER();
-    p[0] = 0xE9;                                /* РїРѕР»РЅС‹Р№ jmp           */
+    p[0] = 0xE9;                                /* полный jmp           */
     TNP_BARRIER();
-    for (int i = 5; i < window; i++) p[i] = 0x90;   /* NOP-С…РІРѕСЃС‚        */
+    for (int i = 5; i < window; i++) p[i] = 0x90;   /* NOP-хвост        */
     os->flush_icache(os, (void *)s->pc, window);
     os->code_writable(os, (void *)s->pc, window, 0);
     s->patch_kind = TNP_PK_JMP;
@@ -964,11 +991,11 @@ int tnp_write_cpuid_jmp_patch(tnp_site *s, int window)
     return 1;
 }
 
-/* B-2053: CPUID-С‚СЂР°РјРїР»РёРЅ Р±РµР· РёСЃРєР»СЋС‡РµРЅРёР№: РіРµРЅРµСЂР°С†РёСЏ + E9-РїР°С‚С‡.
- * 1 = СЃР°Р№С‚ Р·Р°РїР°С‚С‡РµРЅ E9 (Р»РѕРІСѓС€РєР° РЅРµ РЅСѓР¶РЅР°); 0 = РѕС‚РєР°С‚ РЅР° ud2-РїСѓС‚СЊ.    */
+/* B-2053: CPUID-трамплин без исключений: генерация + E9-патч.
+ * 1 = сайт запатчен E9 (ловушка не нужна); 0 = откат на ud2-путь.    */
 static int tnp_emit_cpuid_e9(tnp_site *s)
 {
-    /* env-РІР°СЂРёР°РЅС‚С‹ СЃРїСѓС„Р° РјРµРЅСЏСЋС‚ РјР°СЃРєРё вЂ” С‚СЂР°РјРїР»РёРЅ С‚РѕР»СЊРєРѕ РґР»СЏ РґРµС„РѕР»С‚Р° */
+    /* env-варианты спуфа меняют маски — трамплин только для дефолта */
     if (getenv("PASS_TNP_LZCNT_LEAF") != NULL ||
         getenv("PASS_TNP_LEAF7") != NULL ||
         getenv("PASS_TNP_LEAFD") != NULL ||
@@ -985,8 +1012,12 @@ static int tnp_emit_cpuid_e9(tnp_site *s)
     uintptr_t old = s->stub;
     s->stub = (uintptr_t)mem;
     if (!tnp_write_cpuid_jmp_patch(s, window)) { s->stub = old; return 0; }
-    /* РІСЂРµРјРµРЅРЅС‹Р№ РґР°РјРї С‚СЂР°РјРїР»РёРЅР° (B-2053 РѕС‚Р»Р°РґРєР°) */
-    {
+    /* дамп трамплина (B-2053 отладка). B-2055: gвард tnp__os.log —
+     * без PASS_TNP_LOG os.log == NULL, вызов через NULL = SIGSEGV на
+     * первом E9-сайте ЕЩЁ НА СКАНЕ (процесс гиб до main; на Windows
+     * баг маскировался тем, что прогоны шли всегда с PASS_TNP_LOG,
+     * а риг-сборка с B-2053 вообще не собиралась — _snprintf)       */
+    if (tnp__os.log != NULL) {
         char hex[1024];
         int k = _snprintf(hex, sizeof(hex) - 1, "TNP: E9tramp site=%p stub=%p len=%zu:",
                           (void *)(uintptr_t)s->pc, (void *)(uintptr_t)mem, w.n);
@@ -1006,17 +1037,18 @@ int tnp_emit_stub(tnp_site *s)
     uint64_t base;
     int native_ok = -1;
     const tnp_cfg_t *cfg;
-    /* B-2053: CPUID (len=2) вЂ” СЃРЅР°С‡Р°Р»Р° РїРѕРїС‹С‚РєР° E9-С‚СЂР°РјРїР»РёРЅР° Р‘Р•Р— РёСЃРєР»СЋС‡РµРЅРёР№:
-     * РїРµСЂРµР·Р°РїРёСЃС‹РІР°РµС‚СЃСЏ cpuid+3 СЃР»РµРґСѓСЋС‰РёС… Р±Р°Р№С‚Р° (РѕРЅРё СЂРµР»РѕС†РёСЂСѓСЋС‚СЃСЏ РІ СЃС‚Р°Р±).
-     * Р’С…РѕРґ С‚СЂР°РјРїР»РёРЅР°: RAX=leaf, RCX=sub вЂ” setup-РёРЅСЃС‚СЂСѓРєС†РёРё РїРµСЂРµРґ СЃР°Р№С‚РѕРј
-     * РёСЃРїРѕР»РЅРёР»РёСЃСЊ РєР°Рє РѕР±С‹С‡РЅРѕ. Р’РЅСѓС‚СЂРё вЂ” С‡РµСЃС‚РЅС‹Р№ cpuid + РёРЅР»Р°Р№РЅ-РјР°СЃРєРё
-     * (РґРµС„РѕР»С‚РЅС‹Р№ РїСЂРѕС„РёР»СЊ, РєРѕРЅСЃС‚Р°РЅС‚С‹ = tnp_cpuid_spoof). РћР¶РёРґР°РЅРёРµ B-2052:
-     * СЃР°РјРѕРґРµРґР»РѕРє bun 1.4.x РІС‹Р·С‹РІР°РµС‚ VEH-РґРёСЃРїРµС‚С‡ вЂ” Р·РґРµСЃСЊ РµРіРѕ РЅРµС‚ РІРѕРІСЃРµ. */
+    /* B-2053: CPUID (len=2) — сначала попытка E9-трамплина БЕЗ исключений:
+     * перезаписывается cpuid+3 следующих байта (они релоцируются в стаб).
+     * Вход трамплина: RAX=leaf, RCX=sub — setup-инструкции перед сайтом
+     * исполнились как обычно. Внутри — честный cpuid + инлайн-маски
+     * (дефолтный профиль, константы = tnp_cpuid_spoof). Ожидание B-2052:
+     * самодедлок bun 1.4.x вызывает VEH-диспетч — здесь его нет вовсе. */
     if (s->d.form == TNP_F_CPUID) {
         if (tnp_emit_cpuid_e9(s)) return 1;
-        /* B-2054: emit_cpu_stub (спец-кадр) на bun 1.4.5 даёт дикий
-         * прыжок в середину стаба (AV W->0 / #UD на 0x25EC) — пробуем
-         * генерик-стаб (тот же путь, что у popcnt/tzcnt, баттл-тест)  */
+        /* B-2054/B-2055: спец-кадр emit_cpu_stub (B-2051) на bun 1.4.5
+         * давал дикий прыжок в середину стаба (AV W->0 / #UD на 0x25EC)
+         * и УДАЛЁН целиком (генерик-стаб покрывает CPUID — тот же путь,
+         * что у popcnt/tzcnt, баттл-тест; на риге e2e не деградировал) */
         mem = tnp_pool_reserve(s->pc, TNP_STUB_MAX);
         if (mem == NULL) return 0;
         w.b = mem; w.n = 0;
@@ -1028,7 +1060,7 @@ int tnp_emit_stub(tnp_site *s)
         tnp_stat_add_generic();
         return 1;
     }
-    if (s->d.len < 5) return 0;                 /* jmp РЅРµ РІР»РµР·РµС‚ */
+    if (s->d.len < 5) return 0;                 /* jmp не влезет */
     mem = tnp_pool_reserve(s->pc, TNP_STUB_MAX);
     if (mem == NULL) return 0;
     w.b = mem; w.n = 0;
@@ -1049,7 +1081,7 @@ int tnp_emit_stub(tnp_site *s)
         }
         if (native_ok >= 0) {
             tnp_stub_commit(mem, (w.n + 15) & ~(size_t)15);
-            s->stub = (uintptr_t)mem + (size_t)native_ok;   /* С‚РѕС‡РєР° РІС…РѕРґР° */
+            s->stub = (uintptr_t)mem + (size_t)native_ok;   /* точка входа */
             tnp_dump_stub(s->pc, s->stub, s->d.form, mem, w.n);
             tnp_stat_add_native();
             return 1;
@@ -1065,7 +1097,7 @@ int tnp_emit_stub(tnp_site *s)
     return 1;
 }
 
-/* в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ Р»Р°С‚Р°РЅРёРµ СЃР°Р№С‚РѕРІ в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ */
+/* ──────────── латание сайтов ──────────── */
 int tnp_write_jmp_patch(tnp_site *s)
 {
     if (s->stub == 0 || s->d.len < 5) return 0;
@@ -1074,11 +1106,11 @@ int tnp_write_jmp_patch(tnp_site *s)
     tnp_os_t *os = &tnp__os;
     volatile uint8_t *p = (volatile uint8_t *)s->pc;
     if (!os->code_writable(os, (void *)s->pc, s->d.len, 1)) return 0;
-    p[0] = 0xCC;                                /* 1) Р°С‚РѕРјР°СЂРЅС‹Р№ int3  */
+    p[0] = 0xCC;                                /* 1) атомарный int3  */
     TNP_BARRIER();
     memcpy((void *)(s->pc + 1), &(uint32_t){ (uint32_t)delta }, 4);
     TNP_BARRIER();
-    p[0] = 0xE9;                                /* 3) РїРѕР»РЅС‹Р№ jmp      */
+    p[0] = 0xE9;                                /* 3) полный jmp      */
     TNP_BARRIER();
     for (int i = 5; i < s->d.len; i++) p[i] = 0x90;
     os->flush_icache(os, (void *)s->pc, s->d.len);
@@ -1101,7 +1133,7 @@ int tnp_write_int3_patch(tnp_site *s)
     return 1;
 }
 
-/* РґРѕСЃС‚СѓРї Рє СЃРїРёСЃРєСѓ РїСѓР»РѕРІ РґР»СЏ РґРёР°РіРЅРѕСЃС‚РёРєРё (PASS_TNP_DUMP) */
+/* доступ к списку пулов для диагностики (PASS_TNP_DUMP) */
 tnp_pool *tnp_pools_debug(void) { return tnp_pools; }
 
 
