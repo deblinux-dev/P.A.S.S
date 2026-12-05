@@ -188,6 +188,12 @@ void tnp_cpuid_spoof(uint32_t leaf, uint32_t sub,
 void tnp_cpuid_trap_helper(uint32_t leaf, uint32_t sub, uint32_t out[4])
 {
     tnp_cpuid_spoof(leaf, sub, &out[0], &out[1], &out[2], &out[3]);
+    /* B-2054: след CPUID-вызовов (сравнение с DR-следом, -verbose 2):
+     * PASS_TNP_CPUID_TRACE=1 + PASS_TNP_LOG. Каждый вызов = строка
+     * "CPUID leaf sub -> eax ebx ecx edx".                                */
+    if (getenv("PASS_TNP_CPUID_TRACE") != NULL)
+        tnp_logf("CPUID %08x %u -> %08x %08x %08x %08x\n",
+                 leaf, sub, out[0], out[1], out[2], out[3]);
 }
 
 /* ──────────── length-декодер x86-64 (для verify_start) ────────────

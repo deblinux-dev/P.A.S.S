@@ -1014,15 +1014,18 @@ int tnp_emit_stub(tnp_site *s)
      * СЃР°РјРѕРґРµРґР»РѕРє bun 1.4.x РІС‹Р·С‹РІР°РµС‚ VEH-РґРёСЃРїРµС‚С‡ вЂ” Р·РґРµСЃСЊ РµРіРѕ РЅРµС‚ РІРѕРІСЃРµ. */
     if (s->d.form == TNP_F_CPUID) {
         if (tnp_emit_cpuid_e9(s)) return 1;
+        /* B-2054: emit_cpu_stub (спец-кадр) на bun 1.4.5 даёт дикий
+         * прыжок в середину стаба (AV W->0 / #UD на 0x25EC) — пробуем
+         * генерик-стаб (тот же путь, что у popcnt/tzcnt, баттл-тест)  */
         mem = tnp_pool_reserve(s->pc, TNP_STUB_MAX);
         if (mem == NULL) return 0;
         w.b = mem; w.n = 0;
         base = (uint64_t)(uintptr_t)mem;
-        if (emit_cpu_stub(&w, s, base) != 0) return 0;
+        emit_generic_stub(&w, s, base);
+        if (w.n == 0 || w.n + 64 > TNP_STUB_MAX) return 0;
         tnp_stub_commit(mem, (w.n + 15) & ~(size_t)15);
         s->stub = (uintptr_t)mem;
-        tnp_dump_stub(s->pc, s->stub, s->d.form, mem, w.n);
-        tnp_stat_add_native();
+        tnp_stat_add_generic();
         return 1;
     }
     if (s->d.len < 5) return 0;                 /* jmp РЅРµ РІР»РµР·РµС‚ */
@@ -1100,4 +1103,5 @@ int tnp_write_int3_patch(tnp_site *s)
 
 /* РґРѕСЃС‚СѓРї Рє СЃРїРёСЃРєСѓ РїСѓР»РѕРІ РґР»СЏ РґРёР°РіРЅРѕСЃС‚РёРєРё (PASS_TNP_DUMP) */
 tnp_pool *tnp_pools_debug(void) { return tnp_pools; }
+
 
