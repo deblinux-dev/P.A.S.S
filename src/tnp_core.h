@@ -74,6 +74,7 @@ enum {
     TNP_F_PINSRB,                   /* 66 0F 3A 20 /r ib               */
     TNP_F_PINSRD,                   /* 66 0F 3A 22 /r ib               */
     TNP_F_PINSRQ,                   /* 66 REX.W 0F 3A 22 /r ib         */
+    TNP_F_XGETBV,                   /* 0F 01 D0 (без префиксов/REX)    */
     TNP_F_MAX
 };
 
@@ -159,14 +160,18 @@ void tnp_cpuid_spoof(uint32_t leaf, uint32_t sub,
  * out[4] = {RAX, RBX, RCX, RDX} — ровно выходы инструкции CPUID. */
 void tnp_cpuid_trap_helper(uint32_t leaf, uint32_t sub, uint32_t out[4]);
 
-/* ── B-2055: след CPUID-вызовов (PASS_TNP_CPUID_TRACE=1) ──
+/* ── B-2055/B-2057: след CPUID/xgetbv (PASS_TNP_CPUID_TRACE=1) ──
  * Кольцевой буфер в .data libtnp: E9-трамплин пишет инлайн-асмом,
  * C-путь (generic-стаб/эмуляция) — tnp_trace_push. Выгрузка —
- * по тику HANGWATCH (оболочки), чтобы не ломать ABI трамплина.    */
+ * по тику HANGWATCH (оболочки), чтобы не ломать ABI трамплина.
+ * Запись = {leaf, sub, tid, pad} (16 байт; B-2057: tid = TEB
+ * ClientId.UniqueThread — разделяет потоки в следе). Маркер-лист
+ * 0xF01D0 = запись xgetbv (sub = XCR0.hi, pad = XCR0.lo; B-2057:
+ * xgetbv-трамплин, PASS_TNP_XGETBV_RVA).                       */
 void     tnp_trace_push(uint32_t leaf, uint32_t sub);
 /* скопировать до max записей (от самой старой доступной);
  * возвращает число скопированных. seq восстанавливается по порядку. */
-uint32_t tnp_cpuid_trace_drain(uint32_t (*dst)[2], uint32_t max);
+uint32_t tnp_cpuid_trace_drain(uint32_t (*dst)[4], uint32_t max);
 /* монотонный счётчик записей (для анализа дыр последовательности)   */
 uint32_t tnp_cpuid_trace_pos(void);
 

@@ -557,6 +557,14 @@ int tnp_decode(const uint8_t *p, uint64_t pc, tnp_insn *d)
         d->next_ip = pc + 2;
         return 1;
     }
+    /* B-2057: xgetbv (0F 01 D0, без префиксов/REX; прочие 0F 01 xx =
+     * привилегированные/системные — не трогаем)                     */
+    if (q == p && op1 == 0x01 && q[2] == 0xD0) {
+        d->form = TNP_F_XGETBV; d->len = 3;
+        d->orig[0] = 0x0F; d->orig[1] = 0x01; d->orig[2] = 0xD0;
+        d->next_ip = pc + 3;
+        return 1;
+    }
     if (op1 == 0xB8 && simd != PFX_NONE) {      /* popcnt: F2/F3 + 66→16бит */
         d->form = TNP_F_POPCNT;
         d->opsize = (rex & 8) ? 8 : (p66 ? 2 : 4);
@@ -1857,6 +1865,28 @@ static int tnp_scan_at(uint8_t *p, uint8_t *begin, uint8_t *end, int *nsites)
        с 0F дал бы неверную форму (movbe вместо crc32 и т.п.)      */
     if (p > begin && *p == 0x0F && tnp_byte_is_prefix(p[-1])) return 1;
     if (!tnp_decode(p, (uint64_t)(uintptr_t)p, &d)) return 1;
+    /* B-2057: xgetbv — только по env-списку (PASS_TNP_XGETBV_RVA);
+     * сразу E9-трамплин БЕЗ ud2 (len=3: ud2 из 2 байт оставил бы
+     * хвостовой байт инструкции). Без env сайт не трогается.
+     * Ставим ДО eager-гейта: форма не mandatory, скан должен
+     * доходить сюда и без PASS_TNP_EAGER.                      */
+    if (d.form == TNP_F_XGETBV) {
+        if (getenv("PASS_TNP_XGETBV_RVA") == NULL) return 1;
+        if (tnp_os.verify_start &&
+            !tnp_os.verify_start(&tnp_os, (uintptr_t)p)) return 1;
+        if (tnp_site_lookup((uintptr_t)p) != NULL) return 1;
+        tnp_site *sx = tnp_site_register((uintptr_t)p, &d);
+        if (sx == NULL) return 1;
+        tnp_logf("TNP: сайт %p форма=%d len=%d байты=%02x %02x %02x %02x\n",
+                 (void *)p, d.form, d.len, d.orig[0], d.orig[1],
+                 d.orig[2], d.orig[3]);
+        tnp_emit_stub(sx);
+        if (sx->patch_kind == TNP_PK_JMP) {
+            (*nsites)++;
+            return sx->patch_len > 0 ? sx->patch_len : 5;
+        }
+        return 1;
+    }
     if (!tnp_cfg.eager_all && !tnp_form_mandatory(d.form)) return 1;
     if (d.form == TNP_F_CPUID && getenv("PASS_TNP_NOCPUID") != NULL) return 1;
     if ((d.form == TNP_F_TZCNT || d.form == TNP_F_LZCNT) &&
@@ -1905,7 +1935,7 @@ int tnp_scan_range(uint8_t *begin, uint8_t *end)
         uint8_t c = *p;
         if (c == 0x0F) {
             uint8_t c1 = p[1];
-            if (c1 == 0xA2 || c1 == 0x38 || c1 == 0x3A)
+            if (c1 == 0xA2 || c1 == 0x38 || c1 == 0x3A || c1 == 0x01)
                 skip = tnp_scan_at(p, begin, end, &nsites);
         } else if (c == 0xF3 || c == 0xF2 || c == 0x66) {
             /* B-2051: дешёвый пре-фильтр. Все целевые формы с этими

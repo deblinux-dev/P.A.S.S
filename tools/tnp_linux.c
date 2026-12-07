@@ -931,6 +931,7 @@ static void *lw_hangwatch(void *arg)
     if (hangsec <= 0) return NULL;
     int dumped = 0;
     uint64_t prev_tick = tnp_last_trap_tick();
+    uint32_t idx_last = 0;               /* B-2057: только новые записи за тик */
     for (;;) {
         struct timespec ts = { 0, 200 * 1000 * 1000 };  /* 200 мс */
         nanosleep(&ts, NULL);
@@ -938,18 +939,25 @@ static void *lw_hangwatch(void *arg)
          * rt_sigaction напрямую, мимо перехвата sigaction) — вернуть:
          * на Windows это не нужно — VEH первый в цепи всегда.        */
         tnp_reassert_handlers();
-        /* B-2055: выгрузка следа CPUID по тику (PASS_TNP_CPUID_TRACE):
-         * трамплин пишет вызовы инлайн-асмом в кольцевой буфер libtnp,
-         * вывод в лог — отсюда (ABI трамплина не ломается).           */
-        if (g_log != NULL && getenv("PASS_TNP_CPUID_TRACE") != NULL) {
-            uint32_t ents[256][2];
-            uint32_t n = tnp_cpuid_trace_drain(ents, 256);
+        /* B-2055/B-2057: выгрузка следа CPUID/xgetbv по тику —
+         * безусловная (не только в тишине: спин-эксперименты должны
+         * дампиться). Запись {leaf, sub, tid, pad}: TID разделяет
+         * потоки; маркер-лист 0xF01D0 = xgetbv (sub = XCR0.hi,
+         * pad = XCR0.lo). SEQ монотонный глобально (B-2057).        */
+        if (g_log != NULL) {
+            uint32_t ents[256][4];
+            uint32_t cnt = tnp_cpuid_trace_pos();
+            uint32_t from = (idx_last < cnt) ? idx_last : cnt;
+            uint32_t n = cnt - from;
+            if (n > 256) { from = cnt - 256; n = 256; }
             if (n > 0) {
-                uint32_t pos0 = tnp_cpuid_trace_pos() - n;
+                n = tnp_cpuid_trace_drain(ents, n);
                 for (uint32_t i = 0; i < n; i++)
-                    fprintf(g_log, "[CPUIDX] seq=%lu leaf=%08x sub=%u\n",
-                            (unsigned long)(pos0 + i),
-                            ents[i][0], ents[i][1]);
+                    fprintf(g_log, "[CPUIDX] seq=%lu tid=%lu leaf=%08x sub=%u pad=%08x\n",
+                            (unsigned long)(from + i),
+                            (unsigned long)ents[i][2],
+                            ents[i][0], ents[i][1], ents[i][3]);
+                idx_last = from + n;
                 fflush(g_log);
             }
         }

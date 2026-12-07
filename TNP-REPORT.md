@@ -1386,3 +1386,155 @@ bun 1.4.5-win + TNP: детлок В MIMALLOC (once-инициализация +
 куча), либо (б) починить/обойти bun-side (нативный тест на SSE4.2-хосте
 решает: bun#30613/#28399 указывают, что bun ≥1.3.8 без AVX2 и так
 падает — вероятно БАГ BUN, тогда TNB-спуф faithful и чинить надо bun).
+
+## B-2057 (первый ИИ, 2026-12-07): бутстрап mimalloc 3.5.3 вскрыт по ИСХОДНИКАМ + п.6 код
+
+### 1. Исходники опознаны (не гадание по дизасму)
+
+bun 1.4.5 = **mimalloc v3.5.3, форк oven-sh/mimalloc** (commit 92ef6587,
+отражён в scripts/build/deps/mimalloc.ts bun-v1.4.5; рантайм сам печатает
+«mimalloc: process init … v3.5.3, release» — снято MIMALLOC_VERBOSE=1).
+Исходники в scripts/mi353/. Windows-сборка bun: статический CRT, mi_* вызываются
+НАПРЯМУЮ (malloc-override ВЫКЛ), MI_FREE_USE_PAGEMAP=1.
+
+### 2. Карта бутстрапа (дизасм bun.exe 1.4.5-win + исходники, всё сходится)
+
+- **TLS-callback[0] = 0x1000..0x1314 (одна функция)**: `cmp edx,1` — только
+  PROCESS_ATTACH → (0x101a) флаг → (0x1021) чтение once.tid → не «done» →
+  **0x127e = once-enter**: `rsi=gs:[0x30]` (TEB = _mi_thread_id!), owner-check
+  `cmp rax,rsi; je 0x1032` (рекурсия = пропуск), `AcquireSRWLockExclusive(0x6ac8170)`,
+  `lock cmpxchg [0x6ac8168], rsi` (0→TEB), **`call 0x1320` (init-тело ПОД локом)**,
+  затем tid=1 и Release. Вторая инлайн-копия того же once — 0x38a7..0x38fb
+  (в thread-init пути), ТЕЖЕ {0x6ac8168, 0x6ac8170}.
+- **{0x6ac8168, 0x6ac8170} = `mi_atomic_once_t {tid; mi_lock_t(SRWLOCK)}`** —
+  статик do_once из `mi_process_init` (include/mimalloc/atomic.h:589).
+  «once-слово = указатель» рантайма = TEB главного потока.
+- **Блок 0x11ED..0x1277 = хвост `_mi_auto_process_init`**: `_mi_theap_default()`
+  (чтение TLS-слота) + random-reseed: `rdi=[theap+0x418]` (subproc), `cmp [rdi+0x28],0`
+  (= subproc->theap_meta != NULL), `AcquireSRWLockExclusive(rdi+0x558)`
+  (= **subproc->theap_meta_lock** — «all allocations in theap_meta need a lock»),
+  provider 0x40a0 = `_mi_random_reinit_if_weak` (theap+0x488 = random-контекст;
+  [rsi+0x50c] = random.weak ✓ точно по layout).
+- **0x1320..0x1cbe = mi_process_init_once**: verbose «process init», detect_cpu
+  (CPUID-кольцо фаза A), options, os_init, heap_main_init (do_once), page_map
+  (do_once {0x6ac8370,0x6ac8378}), **mi_thread_init → _mi_theap_default_set →
+  `_mi_tls_slots_init` (0x3ef0: свой do_once {0x6ac8210,0x6ac8218}, TlsAlloc×2)
+  → TlsSetValue (0x1c48)** — thread-struct main создаётся ВНУТРИ once#1.
+- **TLS-слоты (prim-tls.c, МИ ВИН32-модель)**: 4 слова-статика с файл-инициализацией
+  — default {0x69B7680=0x2F0, 0x69B7688=1023}, cached {0x69B7690=0x2F0, 0x69B7698=1023}.
+  0x2F0 = 752 = MI_TLS_EXPANSION_SLOT (0x1780/8), 1023 = reserved «default NULL»
+  слот. Читатель: `rax=[0x69B7680]; rsi=gs:[rax*8]; cmp rax,0x2F0 → fallback:
+  rsi = expansion[ [0x69B7688] ]`. **Файл-байты подтверждены** (0x69B6088/098).
+- Копии fallback-чтения: 0x12ee (callback), 0x1c97 (init-тело), 0x3906/0x3928
+  (thread-init-функция 0x37e0..0x3cd7 — там же TlsAlloc-call 0x3ad0, TlsSetValue
+  0x3b00 и CreateThread 0x3c1b = scavenger).
+
+### 3. Модель детлока — уточнение (owner-check ЕСТЬ, рекурсия через fallback)
+
+Собственная owner-check защита once (`once_tid == current TEB → skip`) работает —
+рекурсия в once-enter не дедлокирует. Самодедлок = **0x1247-путь**: main держит
+once#1 (tid=TEB ✓ рантайм) и берёт SRW **по тому же адресу 0x6ac8170** через
+`rdi+0x558`, где rdi = [theap+0x418], а theap получен **fallback-чтением
+expansion[1023]** (слова слота ещё файл-инициализация 0x2F0/1023 — рантайм ✓).
+То есть в момент детлока main обрабатывает **ЧУЖОЙ/МУСОРНЫЙ theap** из
+expansion[1023] (у воркеров рантайм это и видел: [struct+0x418] = тегированный
+0x…f269 — не валидный theap!). Последствия: `mi_theap_is_initialized(мусор)=true`
+→ `_mi_thread_init_with_heap` выходит рано → **TlsAlloc НИКОГДА не выполняется**
+→ слова слота остаются 0x2F0 навсегда ✓ рантайм → все ленивые пути читают мусор.
+
+**Ответ на главный вопрос**: «первой аллокации ДО once» под нативой/DR НЕТ —
+main и там проходит once с пустым TLS-слотом, но его fallback возвращает NULL
+(expansion[1023] = 0) → инициализация идёт штатно до TlsAlloc и слова обновляются.
+**Под TNP expansion[1023] НЕ пуст** (кто-то написал raw-индекс 1087 до
+_mi_tls_slots_init, либо мусор от чтения ещё не созданного массива) → первый же
+`_mi_theap_default()` возвращает мусор → ранний выход → вечный 0x2F0 → детлок.
+Расхождение DR/TNP — НЕ в значениях CPUID (бит-в-байт подтверждено), а в
+**контексте процесса до TLS-callback'а** (чужой TLS-индекс 1087/состояние массива
+expansion — см. пробы).
+
+### 4. п.1 — эмпирика в песочнице (Linux-build, без TNP)
+
+- bun 1.4.5 (linux-x64, mimalloc 3.5.3) под **qemu -cpu Nehalem** (SSE4.2, XSAVE,
+  БЕЗ AVX/AVX2 — аналог SSE4.2-хоста) + реальный JS-ворклоад (10k объектов):
+  **rc=0, мгновенно**. Контроль -cpu max (AVX2): rc=0.
+- bun 1.2.14 под Nehalem: SIGILL (rc=132) — статическая инструкция вне Nehalem
+  (у 1.2.14-дефолта нет runtime-диспетчеризации), под max — ок. К гейту SSE4.2
+  отношение прямое, к AVX2 — нет.
+- MIMALLOC_VERBOSE=1 подтверждает mimalloc 3.5.3 и чистый init на Linux.
+- **Вывод**: гипотеза «bun ≥1.3.8 сломан без AVX2» на Linux-сборке НЕ
+  воспроизводится в виде дедлока; если нативный win-тест (SSE4.2-хост, -cpu host,
+  без TNP) НЕ зависнет — виноват контекст TNP-процесса (п.3/пробы), если зависнет
+  с rcx=<SRW-аналог> — win-специфика TLS-callback+loader-lock. Нативный win-тест
+  ОСТАЁТСЯ решающим (win-init ≠ linux-init: TLS-callback, loader lock, TlsAlloc
+  внутри once — на Linux этого механизма нет вовсе).
+
+### 5. п.3 — почему 1.2.14 под TNP работает: ДРУГОЙ бутстрап by design
+
+bun 1.2.14 (дизасм bun-windows-x64 1.2.14, mimalloc-кластер 0x2394xxx):
+- process-init через **InitOnceExecuteOnce** (Win32 once, реэнтрантно-безопасный,
+  callback исполняется inline для owner-потока) — НЕ самодельный {tid,SRW}-once;
+- **TlsAlloc внутри InitOnce-callback** (0x2394c84) ДО ленивых путей;
+- нет fallback-чтения expansion[1023], нет {tid,SRW} с аллокацией под локом.
+Дедлок-окна класса B-2056 в 2.1.x НЕ СУЩЕСТВУЕТ конструктивно.
+
+### 6. Пробы (расширенный WATCH/HANGW, закрывают «кто писал expansion[1023]»)
+
+WATCH_RVA (главный образ): `69B7680,69B7688,69B7690,69B7698,6AC8168,6AC7C40,
+6AC8210,6AC8218,6ACDE60,6ACDE68,6AC81F0,6AC8200,6AC8208`
+- 69B7688≠0x3FF до детлока → слова обновлялись (fallback не виноват) — иначе fallback-гипотеза;
+- 6AC7C40 (=rdi+0x28, theap_meta) ≠ 0 при живом 69B7680=0x2F0 → мертвый путь подтверждён;
+- 6ACDE60/68 — лок секции TlsSetValue (0x1abf..0x1c78): кто держит на детлоке;
+- 6AC8210/18 — once#4 TLS-slots: tid-слово покажет, заходил ли кто-то в TlsAlloc.
+HANGW-дамп потока: добавить **gs:[0x1780] → [x+0x1FF8]** (expansion[1023] текущего
+потока) и [gs:0x1780] сам — прямое чтение подозреваемого слота (один qword решает).
+
+### 7. Патчи-кандидаты (bun.exe 1.4.5-win, файловые смещения для патчера)
+
+- **P1 (данные, безопасный, 8 байт)**: file 0x69B6088: `FF 03 00 00` → `FE 03 00 00`
+  (начальный default-expansion-индекс 1023→1022); file 0x69B6098: то же (cached).
+  Смысл: pre-alloc fallback читает ГАРАНТИРОВАННО-нулевой слот 1022 вместо
+  зарезервированного 1023 (в который и идёт чужой TlsSetValue(1087)). После
+  TlsAlloc слова перезаписываются реальными индексами — expansion-режим не ломается.
+- **P2 (код, 6 байт)**: file 0x637 (=RVA 0x1237): `0F 84 CA 00 00 00` →
+  `E9 CB 00 00 00 90` — безусловный переход на эпилог: reseed НИКОГДА не берёт
+  theap_meta_lock (0x1247-сайт) — сайт детлока устранён; потери: только
+  random-reseed (остаётся weak — benign).
+- **A1 (код, опционально)**: file 0x701 (=RVA 0x1301): `0F 85 0D FF FF FF` →
+  `31 F6 90 90 90 90` — fallback#1 никогда не трактует non-NULL expansion[1023]
+  как theap. ОСТОРОЖНО: ломает expansion-режим ПОСЛЕ TlsAlloc (если TlsAlloc
+  вернул индекс ≥64) — применять только вместе с проверкой 0x69B7688 в пробах
+  (если TlsAlloc уходит в direct-режим, <64 — A1 безопасен; на типовой машине
+  bun слоты 0..63 почти пусты → скорее всего direct).
+- Порядок эксперимента: P1 → P2 → P1+P2. KAT/stub_validate обязательны.
+
+### 8. п.6 — код (сделано, батарея 15/15)
+
+- **[CPUIDX] SEQ монотонный глобально**: прежний E9-трамплин хранил в счётчике
+  ЗАМАСКИРОВАННЫЙ индекс слота (`and edx,RING-1`) — seq обнулялся каждые 16384.
+  Теперь: raw cnt → `mov [r11],edx` (без маски), слот = raw&RING-1 отдельно;
+  C-путь (tnp_trace_push) согласован.
+- **Запись {leaf, sub, tid, pad}**: TID = gs:[0x48] (TEB ClientId.UniqueThread)
+  — разделяет 5 потоков фазы A; строка: `seq=%lu tid=%lu tick=%lu leaf=%08x sub=%u pad=%08x`.
+  Дрен печает ТОЛЬКО новые записи (idx_last) — перекрывающиеся окна раньше
+  давали «сбросы seq» в логе и при исправном счётчике.
+- **Выгрузка по тику БЕЗУСЛОВНАЯ** (не в тишине): PASS_TNP_CPUID_SPIN-прогоны
+  теперь дампятся; гейт PASS_TNP_CPUID_TRACE остаётся на/вне генерации трамплинов.
+- **xgetbv в трассу (B-2055 п.4)**: новая форма TNP_F_XGETBV (0F 01 D0),
+  E9-трамплин по **PASS_TNP_XGETBV_RVA** (без env сайты честные, ud2 НЕ ставится);
+  запись {0xF01D0, XCR0.hi, tid, XCR0.lo}.
+- Батарея: KAT 93, stub_validate 9624, e2e (ловушки/стабы/спуф/трамплин-матрица/
+  SCAN_JIT/CPUID_TRACE/bench) — **15/15 OK**; монотонность seq проверена
+  отдельным прогоном; hex-дамп нового трамплина сверен по байтам.
+
+### 9. Env-ключи для рига (одной строкой)
+
+PASS_TNP_EAGER=1 PASS_TNP_LOG=<лог> PASS_TNP_CPUID_TRACE=1 PASS_TNP_HANGSEC=10 PASS_TNP_XGETBV_RVA=51daf2d PASS_TNP_WATCH_RVA=69B7680,69B7688,69B7690,69B7698,6AC8168,6AC7C40,6AC8210,6AC8218,6ACDE60,6ACDE68,6AC81F0,6AC8200,6AC8208
+
+### 10. Артефакты
+
+- scripts/b2057_disasm.py/.out, b2057_pdata.py, b2057_data.py, b2057_iat.py,
+  b2057_tlsalloc.py, b2057_1214.py — воспроизводимый разбор (pefile+capstone+numpy);
+- scripts/mi353/ — исходники форка mimalloc (oven-sh@92ef6587) + bun-v1.4.5 sparse-clone;
+- bun.exe/bun 1.2.14-win — не коммитятся (в bunlab2: bun145win/, bun1214win/).
+- Тег v0.2.11 НЕ ставится: bun 1.4.5 на риге целиком не работает (детлок жив,
+  патчи P1/P2 не прогнаны).

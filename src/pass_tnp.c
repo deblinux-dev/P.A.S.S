@@ -83,13 +83,12 @@ static int tnp_scan_jit_enabled(void)
     return tnp_scan_jit_mode;
 }
 
-/* B-2055: выгрузка следа CPUID по тику HANGWATCH (PASS_TNP_CPUID_TRACE) */
-static int tnp_trace_drain_on = -1;
+/* B-2055: выгрузка следа CPUID по тику HANGWATCH (PASS_TNP_CPUID_TRACE)
+ * B-2057: выгрузка БЕЗУСЛОВНАЯ по тику (не только в тишине) — иначе
+ * замедленные прогоны (PASS_TNP_CPUID_SPIN) не дампятся.             */
+static int tnp_trace_drain_on = 1;   /* безусловная (B-2057)          */
 static int tnp_trace_drain_enabled(void)
 {
-    if (tnp_trace_drain_on < 0)
-        tnp_trace_drain_on =
-            (GetEnvironmentVariableA("PASS_TNP_CPUID_TRACE", NULL, 0) > 0);
     return tnp_trace_drain_on;
 }
 
@@ -1018,20 +1017,33 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
     if (hangsec == 0) return 0;              /* выключен */
     int dumped_this_silence = 0;
     uint64_t prev_tick = tnp_last_trap_tick();
+    uint32_t idx_last = 0;               /* B-2057: только НОВЫЕ записи за тик
+                                     * (дрэн не потребляет кольцо; печать
+                                     * перекрывающихся окон давала «сбросы
+                                     * seq» в логе между тиками)         */
     for (;;) {
         Sleep(1000);
-        /* B-2055: выгрузка следа CPUID по тику (PASS_TNP_CPUID_TRACE):
-         * трамплин пишет вызовы в кольцевой буфер чистым асмом, вывод
-         * в лог — отсюда (отдельный поток), ABI трамплина не ломается. */
+        /* B-2055/B-2057: выгрузка следа CPUID/xgetbv по тику —
+         * безусловная (не только в тишине: спин-эксперименты должны
+         * дампиться). Запись {leaf, sub, tid, pad} (B-2057: TID
+         * разделяет 5 потоков фазы A; маркер-лист 0xF01D0 = xgetbv
+         * (sub = XCR0.hi, pad = XCR0.lo). SEQ монотонный глобально. */
         if (tnp_trace_drain_enabled()) {
-            uint32_t ents[256][2];
-            uint32_t n = tnp_cpuid_trace_drain(ents, 256);
+            uint32_t ents[256][4];
+            uint32_t cnt = tnp_cpuid_trace_pos();
+            uint32_t from = (idx_last < cnt) ? idx_last : cnt;
+            uint32_t n = cnt - from;
+            if (n > 256) { from = cnt - 256; n = 256; }
             if (n > 0) {
-                uint32_t pos0 = tnp_cpuid_trace_pos() - n;
+                n = tnp_cpuid_trace_drain(ents, n);
+                DWORD tick = GetTickCount();
                 for (uint32_t i = 0; i < n; i++)
-                    tnp_hangwatch_log("[CPUIDX] seq=%lu leaf=%08x sub=%u\r\n",
-                                      (unsigned long)(pos0 + i),
-                                      ents[i][0], ents[i][1]);
+                    tnp_hangwatch_log("[CPUIDX] seq=%lu tid=%lu tick=%lu leaf=%08x sub=%u pad=%08x\r\n",
+                                      (unsigned long)(from + i),
+                                      (unsigned long)ents[i][2],
+                                      (unsigned long)tick,
+                                      ents[i][0], ents[i][1], ents[i][3]);
+                idx_last = from + n;
             }
         }
         /* B-2052: тик-скан JIT-регионов — страховка RWX-регионов,

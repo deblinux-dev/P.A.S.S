@@ -113,21 +113,28 @@ void tnp_stub_reset(void)
     /* тесты: пул не освобождаем (стабы могут быть живы) */
 }
 
-/* ──────────── след CPUID (B-2055) ────────────
- * PASS_TNP_CPUID_TRACE=1: E9-трамплин пишет каждый вызов (leaf/sub) в
- * кольцевой буфер в .data libtnp ЧИСТЫМ АСМОМ (mov/lea/and внутри окна
- * pushfq/popfq; rax/rcx = входы cpuid не трогаются, rbx/rdx = выходы —
- * их прикладные значения cpuid затирает сам, r10/r11 — под push/pop).
+/* ──────────── след CPUID/xgetbv (B-2055/B-2057) ────────────
+ * PASS_TNP_CPUID_TRACE=1: E9-трамплин пишет каждый вызов
+ * {leaf, sub, tid, pad} в кольцевой буфер в .data libtnp ЧИСТЫМ
+ * АСМОМ (mov/lea/and внутри окна pushfq/popfq; rax/rcx = входы
+ * cpuid не трогаются, rbx/rdx = выходы — их прикладные значения
+ * cpuid затирает сам, r10/r11 — под push/pop).
  * Выгрузка буфера — tnp_cpuid_trace_drain() по тику HANGWATCH
  * (отдельный поток оболочки) — вывод в лог не ломает ABI трамплина.
- * Счётчик монотонный (маска TNP_TRACE_RING-1 даёт индекс слота):
- * дыры в последовательности номеров = пропуски/гонка многопоточных
- * вызовов (диагностика — однопоточный CPU-детект, гонка маловероятна).
- * C-путь (generic-стаб → tnp_emulate_regs, INCTX) пишет ТОТ ЖЕ буфер
- * через tnp_trace_push — единый след для обоих путей доставки.     */
-#define TNP_TRACE_RING 16384          /* записей (leaf+sub) = 128 КБ    */
+ * Счётчик МОНОТОННЫЙ ГЛОБАЛЬНО (u32, сброс только при перезагрузке
+ * DLL; B-2057: прежний вариант хранил в счётчике ЗАМАСКИРОВАННЫЙ
+ * индекс слота — seq обнулялся каждые RING вызовов). Слот =
+ * raw & (RING-1) вычисляется отдельно (r11d-скретч).
+ * Дыры в последовательности номеров = пропуски/гонка
+ * многопоточных вызовов.
+ * C-путь (generic-стаб → tnp_emulate_regs, INCTX) пишет ТОТ ЖЕ
+ * буфер через tnp_trace_push — единый след для обоих путей доставки.
+ * Маркер-лист 0xF01D0 = запись xgetbv (sub = XCR0.hi, pad-слово =
+ * XCR0.lo): PASS_TNP_XGETBV_RVA — E9-трамплин на указанных сайтах. */
+#define TNP_TRACE_RING 16384          /* записей {leaf,sub,tid,pad} = 256 КБ */
+#define TNP_TRACE_XGETBV 0xF01D0u     /* маркер-лист xgetbv-записей      */
 static volatile uint32_t tnp_trace_cnt;
-static uint32_t tnp_trace_ring[TNP_TRACE_RING][2];
+static uint32_t tnp_trace_ring[TNP_TRACE_RING][4];
 static int tnp_trace_mode = -1;       /* -1 = env не читан              */
 static int tnp_trace_on(void)
 {
@@ -136,23 +143,34 @@ static int tnp_trace_on(void)
     return tnp_trace_mode;
 }
 
+static uint32_t tnp_trace_tid(void)
+{
+#ifdef _WIN32
+    return (uint32_t)(uintptr_t)GetCurrentThreadId();
+#else
+    return 0;
+#endif
+}
+
 void tnp_trace_push(uint32_t leaf, uint32_t sub)
 {
     uint32_t i = tnp_trace_cnt;
-    tnp_trace_ring[i & (TNP_TRACE_RING - 1)][0] = leaf;
-    tnp_trace_ring[i & (TNP_TRACE_RING - 1)][1] = sub;
+    uint32_t *e = tnp_trace_ring[i & (TNP_TRACE_RING - 1)];
+    e[0] = leaf;
+    e[1] = sub;
+    e[2] = tnp_trace_tid();
+    e[3] = 0;
     tnp_trace_cnt = i + 1;             /* release-подобная последовательность */
 }
 
-uint32_t tnp_cpuid_trace_drain(uint32_t (*dst)[2], uint32_t max)
+uint32_t tnp_cpuid_trace_drain(uint32_t (*dst)[4], uint32_t max)
 {
     uint32_t cnt = tnp_trace_cnt;      /* один снимок на дрейн           */
     uint32_t start = (cnt > max) ? cnt - max : 0;
     uint32_t n = cnt - start;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t idx = (start + i) & (TNP_TRACE_RING - 1);
-        dst[i][0] = tnp_trace_ring[idx][0];
-        dst[i][1] = tnp_trace_ring[idx][1];
+        for (int k = 0; k < 4; k++) dst[i][k] = tnp_trace_ring[idx][k];
     }
     return n;
 }
@@ -918,19 +936,34 @@ static int emit_cpuid_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
      *             затираются cpuid — свобода до cpuid);
      *   r10/r11 — сохранены push/pop выше.                          */
     if (trace) {
+        /* B-2057: SEQ = глобально монотонный счётчик (u32, сброс только
+         * при перезагрузке DLL). Прежний вариант писал в счётчик
+         * ЗАМАСКИРОВАННЫЙ индекс слота (and edx,RING-1 → seq обнулялся
+         * каждые RING вызовов; [CPUIDX] «seq сбрасывается между
+         * повторами»). Теперь: ebx = raw cnt; счётчик <- raw+1
+         * БЕЗ маски; слот = raw & RING-1 через r11d (скретч до саблифа).
+         * Запись расширена до {leaf, sub, tid, pad}: TID = gs:[0x48]
+         * (TEB ClientId.UniqueThread) — разделяет 5 потоков фазы A.
+         * EDX = скретч (выход cpuid, свобода до cpuid), EBX тоже.  */
         e8(w, 0x49); e8(w, 0xBA);                    /* movabs r10, ring  */
         e64(w, (uint64_t)(uintptr_t)tnp_trace_ring);
         e8(w, 0x49); e8(w, 0xBB);                    /* movabs r11, cnt   */
         e64(w, (uint64_t)(uintptr_t)&tnp_trace_cnt);
-        e8(w, 0x41); e8(w, 0x8B); e8(w, 0x1B);       /* mov ebx,[r11]     */
-        e8(w, 0x41); e8(w, 0x89); e8(w, 0x04);       /* mov [r10+rbx*8],  */
-        e8(w, 0xDA);                                 /*      eax (leaf)   */
-        e8(w, 0x41); e8(w, 0x89); e8(w, 0x4C);       /* mov [r10+rbx*8+4],*/
-        e8(w, 0xDA); e8(w, 0x04);                    /*      ecx (sub)    */
+        e8(w, 0x41); e8(w, 0x8B); e8(w, 0x1B);       /* mov ebx,[r11] raw */
         e8(w, 0x8D); e8(w, 0x53); e8(w, 0x01);       /* lea edx,[rbx+1]   */
-        e8(w, 0x81); e8(w, 0xE2);                    /* and edx,RING-1    */
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0x13);       /* mov [r11],edx —
+                                     * СЧЁТЧИК БЕЗ МАСКИ (монотонный)  */
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0xDB);       /* mov r11d,ebx      */
+        e8(w, 0x41); e8(w, 0x81); e8(w, 0xE3);       /* and r11d,RING-1   */
         e32(w, TNP_TRACE_RING - 1);
-        e8(w, 0x41); e8(w, 0x89); e8(w, 0x13);       /* mov [r11],edx     */
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0x04);       /* mov [r10+r11*8],  */
+        e8(w, 0xDA);                                 /*      eax (leaf)   */
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0x4C);       /* mov [r10+r11*8+4],*/
+        e8(w, 0xDA); e8(w, 0x04);                    /*      ecx (sub)    */
+        e8(w, 0x65); e8(w, 0x8B); e8(w, 0x15);       /* mov edx,gs:[0x48] */
+        e32(w, 0x48);                                /*      (=TID)       */
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0x54);       /* mov [r10+r11*8+8],*/
+        e8(w, 0xDA); e8(w, 0x08);                    /*      edx (tid)    */
         e8(w, 0x41); e8(w, 0x89); e8(w, 0xC2);       /* mov r10d,eax —
                                      * перезагрузка ЛЕАФА диспетчеру   */
     }
@@ -1029,9 +1062,126 @@ static int emit_cpuid_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
     return 1;
 }
 
+/* ── B-2057: xgetbv в трассу (B-2055 п.4) ──
+ * XCR0 — единственная ЧЕСТНАЯ величина в спуфнутой среде, детекты
+ * ветвятся по ней, но xgetbv невидим CPUID-кольцу. Записи с маркер-
+ * листом 0xF01D0: sub = XCR0.hi, pad = XCR0.lo, tid — от какой нити.
+ * PASS_TNP_XGETBV_RVA="rva,..." (hex, RVA главного образа) — список
+ * сайтов 0F 01 D0 для E9-трамплина (bun 1.4.5: mi-детект 0x51daf2d).
+ * Без env сайты xgetbv НЕ трогаются (выполняются честно).          */
+static int tnp_site_is_xg(uintptr_t pc)
+{
+#ifdef _WIN32
+    static int inited = 0;
+    static uintptr_t base;
+    static uintptr_t rvas[64];
+    static int nrvas;
+    if (!inited) {
+        inited = 1;
+        base = (uintptr_t)GetModuleHandleA(NULL);
+        char buf[512];
+        if (GetEnvironmentVariableA("PASS_TNP_XGETBV_RVA", buf,
+                                    sizeof(buf)) > 0) {
+            char *p = buf;
+            while (*p && nrvas < 64) {
+                unsigned long v = strtoul(p, &p, 16);
+                rvas[nrvas++] = v;
+                if (*p == ',') p++; else break;
+            }
+        }
+    }
+    if (nrvas == 0 || base == 0) return 0;
+    uintptr_t rva = pc - base;
+    for (int i = 0; i < nrvas; i++)
+        if (rvas[i] == rva) return 1;
+#endif
+    return 0;
+}
+
+static int emit_xgetbv_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
+{
+    uint8_t reloc[16];
+    int rcls[8], roff[8], rlen[8], rcount = 0;
+    int trace = tnp_trace_on();
+    const uint8_t *p = (const uint8_t *)(s->pc + 3);
+    /* соседний сайт внутри окна → отказ (релокация чужого ud2)         */
+    for (uintptr_t q = s->pc + 3; q < s->pc + 6; q++)
+        if (tnp_site_lookup(q) != NULL) return 0;
+    /* накопить ЦЕЛЫЕ инструкции, пока окно (3+total) не станет ≥5      */
+    int total = 3, rn = 0;
+    while (total < 5 && rcount < 8) {
+        int l = tnp_insn_len(p + rn, p + rn + 16);
+        if (l <= 0 || l > 15 || rn + l > 15) return 0;
+        int cls = tnp_reloc_classify(p + rn, l);
+        if (cls < 0) return 0;
+        memcpy(reloc + rn, p + rn, l);
+        rcls[rcount] = cls; roff[rcount] = rn; rlen[rcount] = l;
+        rcount++; rn += l; total += l;
+    }
+    if (total > 15) return 0;
+    *window = total;
+
+    e8(w, 0x9C);                         /* pushfq — and-ы ниже меняют флаги */
+    e8(w, 0x41); e8(w, 0x52);            /* push r10                     */
+    e8(w, 0x41); e8(w, 0x53);            /* push r11                     */
+    e8(w, 0x53);                         /* push rbx                     */
+    e8(w, 0x51);                         /* push rcx                     */
+    e8(w, 0x52);                         /* push rdx                     */
+    e8(w, 0x50);                         /* push rax                     */
+    e8(w, 0x0F); e8(w, 0x01); e8(w, 0xD0);  /* xgetbv: edx:eax = XCR0    */
+    if (trace) {
+        /* запись {0xF01D0, XCR0.hi, tid, XCR0.lo}: edx/eax после
+         * xgetbv ещё живы — пишем до pop; r10/r11/rbx/rcx = скретчи
+         * (сохранены push'ами выше). EDX перезаписывается tid'ом
+         * ПОСЛЕ записи hi.                                             */
+        e8(w, 0x49); e8(w, 0xBA);                    /* movabs r10, ring  */
+        e64(w, (uint64_t)(uintptr_t)tnp_trace_ring);
+        e8(w, 0x49); e8(w, 0xBB);                    /* movabs r11, cnt   */
+        e64(w, (uint64_t)(uintptr_t)&tnp_trace_cnt);
+        e8(w, 0x41); e8(w, 0x8B); e8(w, 0x1B);       /* mov ebx,[r11] raw */
+        e8(w, 0x8D); e8(w, 0x4B); e8(w, 0x01);       /* lea ecx,[rbx+1]   */
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0x0B);       /* mov [r11],ecx —
+                                     * счётчик без маски (монотонный) */
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0xDB);       /* mov r11d,ebx      */
+        e8(w, 0x41); e8(w, 0x81); e8(w, 0xE3);       /* and r11d,RING-1   */
+        e32(w, TNP_TRACE_RING - 1);
+        e8(w, 0x41); e8(w, 0xC7); e8(w, 0x04);       /* mov [r10+r11*8],  */
+        e8(w, 0xDA);                                 /*      imm32:       */
+        e32(w, TNP_TRACE_XGETBV);                    /*      маркер       */
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0x54);       /* mov [r10+r11*8+4],*/
+        e8(w, 0xDA); e8(w, 0x04);                    /*      edx (XCR0.hi)*/
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0x44);       /* mov [r10+r11*8+12],*/
+        e8(w, 0xDA); e8(w, 0x0C);                    /*      eax (XCR0.lo)*/
+        e8(w, 0x65); e8(w, 0x8B); e8(w, 0x15);       /* mov edx,gs:[0x48] */
+        e32(w, 0x48);
+        e8(w, 0x41); e8(w, 0x89); e8(w, 0x54);       /* mov [r10+r11*8+8],*/
+        e8(w, 0xDA); e8(w, 0x08);                    /*      edx (tid)    */
+    }
+    e8(w, 0x58);                         /* pop rax                      */
+    e8(w, 0x5A);                         /* pop rdx                      */
+    e8(w, 0x59);                         /* pop rcx                      */
+    e8(w, 0x5B);                         /* pop rbx                      */
+    e8(w, 0x41); e8(w, 0x5B);            /* pop r11                      */
+    e8(w, 0x41); e8(w, 0x5A);            /* pop r10                      */
+    e8(w, 0x9D);                         /* popfq                        */
+    /* релокация накопленных инструкций (ветвления перекодируются)      */
+    for (int i = 0; i < rcount; i++)
+        emit_reloc_insn(w, reloc + roff[i], rlen[i], rcls[i],
+                        (uint64_t)(uintptr_t)(s->pc + 3) + roff[i], base);
+    e8(w, 0xE9);                         /* jmp site+total               */
+    int64_t back = (int64_t)(s->pc + total) -
+                   (int64_t)(base + w->n + 4);
+    if (back > 0x7FFFFFFFll || back < -0x7FFFFFFFll) return 0;
+    e32(w, (uint32_t)back);
+    return 1;
+}
+
 int tnp_write_cpuid_jmp_patch(tnp_site *s, int window)
 {
-    if (s->stub == 0 || s->d.form != TNP_F_CPUID ||
+    /* B-2057: форма разрешена TNP_F_CPUID и TNP_F_XGETBV (E9-патч
+     * одинаков: jmp rel32 поверх окна ≥5 байт)                   */
+    if (s->stub == 0 ||
+        (s->d.form != TNP_F_CPUID && s->d.form != TNP_F_XGETBV) ||
         s->patch_kind == TNP_PK_JMP) return 0;
     if (window < 5 || window > 15) return 0;
     int64_t delta = (int64_t)s->stub - (int64_t)(s->pc + 5);
@@ -1092,6 +1242,36 @@ static int tnp_emit_cpuid_e9(tnp_site *s)
     return 1;
 }
 
+/* B-2057: xgetbv-трамплин без исключений — ТОЛЬКО по env-списку
+ * PASS_TNP_XGETBV_RVA. 1 = сайт запатчен E9; 0 = сайт не тронут
+ * (выполняется честно, ud2-ловушка НЕ ставится).                  */
+static int tnp_emit_xgetbv_e9(tnp_site *s)
+{
+    if (!tnp_site_is_xg(s->pc)) return 0;
+    uint8_t *mem = tnp_pool_reserve(s->pc, TNP_STUB_MAX);
+    if (mem == NULL) return 0;
+    wr_t w; w.b = mem; w.n = 0;
+    int window = 0;
+    if (!emit_xgetbv_e9(&w, s, (uint64_t)(uintptr_t)mem, &window)) {
+        tnp_stub_commit(mem, 0);
+        return 0;
+    }
+    tnp_stub_commit(mem, (w.n + 15) & ~(size_t)15);
+    uintptr_t old = s->stub;
+    s->stub = (uintptr_t)mem;
+    if (!tnp_write_cpuid_jmp_patch(s, window)) { s->stub = old; return 0; }
+    if (tnp__os.log != NULL) {
+        char hex[1024];
+        int k = _snprintf(hex, sizeof(hex) - 1, "TNP: XGetBVtramp site=%p stub=%p len=%zu:",
+                          (void *)(uintptr_t)s->pc, (void *)(uintptr_t)mem, w.n);
+        for (size_t i = 0; i < w.n && k > 0 && k < (int)sizeof(hex) - 3; i++)
+            k += _snprintf(hex + k, sizeof(hex) - (size_t)k - 1, " %02x", mem[i]);
+        if (k > 0) { hex[k] = 0; tnp__os.log(&tnp__os, hex); }
+    }
+    tnp_dump_stub(s->pc, s->stub, s->d.form, mem, w.n);
+    return 1;
+}
+
 int tnp_emit_stub(tnp_site *s)
 {
     uint8_t *mem;
@@ -1121,6 +1301,13 @@ int tnp_emit_stub(tnp_site *s)
         s->stub = (uintptr_t)mem;
         tnp_stat_add_generic();
         return 1;
+    }
+    /* B-2057: xgetbv — только E9-трамплин по env-списку; без env или
+     * при отказе генерации сайт остаётся ЧЕСТНЫМ (ud2 не ставится:
+     * len=3, ud2-патч 2 байтами оставил бы хвостовой байт)         */
+    if (s->d.form == TNP_F_XGETBV) {
+        tnp_emit_xgetbv_e9(s);
+        return 0;                    /* ud2-путь не продолжаем */
     }
     if (s->d.len < 5) return 0;                 /* jmp не влезет */
     mem = tnp_pool_reserve(s->pc, TNP_STUB_MAX);

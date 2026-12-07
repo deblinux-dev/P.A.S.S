@@ -113,7 +113,11 @@ echo "── PASS_TNP_CPUID_TRACE: след CPUID через кольцо E9-т�
 gcc -O2 $FL -o cpuid_trace_probe "$HERE/cpuid_trace_probe.c" || { bad "сборка cpuid_trace_probe"; exit 2; }
 PASS_TNP_EAGER=1 PASS_TNP_CPUID_TRACE=1 PASS_TNP_LOG="$TMP/e_trace.log" \
     LD_PRELOAD="$LIB" ./cpuid_trace_probe > tr_probe.out 2>&1
-if grep -q "\[CPUIDX\] seq=[0-9]* leaf=00000007 sub=0" "$TMP/e_trace.log" && \
+# B-2057: формат строки расширен (seq=tid=tick=leaf=sub=pad на Windows;
+# Linux-оболочка печатает seq/tid/leaf/sub/pad — TID на Linux = мусор
+# TCB gs:[0x48], осмысленный TID только на Windows-риге), SEQ
+# монотонный. Критерий — наличие всех 3 листов в следе.
+if grep -q "\[CPUIDX\] seq=[0-9]* tid=[0-9]* leaf=00000007 sub=0" "$TMP/e_trace.log" && \
    grep -q "leaf=80000001" "$TMP/e_trace.log" && \
    grep -q "leaf=00000001" "$TMP/e_trace.log"; then
     ok "CPUID_TRACE: кольцо E9-трамплина → [CPUIDX] в логе (все 3 листа)"
