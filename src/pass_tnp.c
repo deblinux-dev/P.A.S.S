@@ -955,6 +955,24 @@ static void tnp_dump_thread(DWORD tid, HANDLE th)
                           (unsigned long long)c.Rdx, r2 ? v2 : 0,
                           (unsigned long long)c.R8);
     }
+    /* B-2056: mimalloc-контекст (разбор второй ИИ): per-thread структура
+     * = RSI (динамический слот, слово 0x69b7680); поля +0x410/+0x418 =
+     * указатели хипа; [tls+0x418]+0x558 = GPA SRW 0x6ac8170. Дамп RSI
+     * и его хип-полей — виден владелец/состояние при детлоке.          */
+    {
+        uint64_t v0 = 0, v1 = 0, v2 = 0;
+        uintptr_t cp = 0;
+        tnp_hangwatch_log("[HANGW] tid=%lu rsi=%I64x rdi=%I64x rbx=%I64x r12=%I64x\r\n",
+                          (unsigned long)tid,
+                          (unsigned long long)c.Rsi, (unsigned long long)c.Rdi,
+                          (unsigned long long)c.Rbx, (unsigned long long)c.R12);
+        int r0 = tnp_read_qword((uintptr_t)c.Rsi + 0x410, &v0, &cp);
+        int r1 = tnp_read_qword((uintptr_t)c.Rsi + 0x418, &v1, &cp);
+        int r2 = tnp_read_qword((uintptr_t)c.Rsi + 0x420, &v2, &cp);
+        tnp_hangwatch_log("[HANGW] tid=%lu [rsi+410]=%I64x [rsi+418]=%I64x [rsi+420]=%I64x ok=%d%d%d\r\n",
+                          (unsigned long)tid,
+                          r0 ? v0 : 0, r1 ? v1 : 0, r2 ? v2 : 0, r0, r1, r2);
+    }
     tnp_hw_busy = 0;
     if (!c.Rsp) return;
     /* скан стека: адреса модулей = вероятные фреймы вызова;

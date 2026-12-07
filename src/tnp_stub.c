@@ -23,6 +23,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #if defined(_MSC_VER)
   #define TNP_NOINLINE __declspec(noinline)
@@ -813,6 +819,43 @@ static void emit_reloc_insn(wr_t *w, const uint8_t *ins, int l, int cls,
     for (int i = 0; i < l; i++) e8(w, ins[i]);   /* непонятное — как есть  */
 }
 
+/* ──────────── B-2056: site-зависимый спуф ────────────
+ * PASS_TNP_CPUID_RAW_RVA="rva1,rva2,..." (hex, RVA главного образа):
+ * перечисленные CPUID-сайты отдаются ЧЕСТНО (трамплин без масок).
+ * Мотив: mimalloc-детект bun (0x51DADF8-кластер) со спуфнутым
+ * SSE4.2 уходит в рекурсивный SRW GPA-самодедлок (rcx=0x6AC8170,
+ * подтверждено HANGW), с честными значениями mimalloc работает
+ * (NOCPUID-прогон, 12с стартапа). Zig-детект продолжает получать
+ * спуф → bun проходит свою проверку SSE4.2.                          */
+static int tnp_site_is_raw(uintptr_t pc)
+{
+#ifdef _WIN32
+    static int inited = 0;
+    static uintptr_t base;
+    static uintptr_t rvas[64];
+    static int nrvas;
+    if (!inited) {
+        inited = 1;
+        base = (uintptr_t)GetModuleHandleA(NULL);
+        char buf[512];
+        if (GetEnvironmentVariableA("PASS_TNP_CPUID_RAW_RVA", buf,
+                                    sizeof(buf)) > 0) {
+            char *p = buf;
+            while (*p && nrvas < 64) {
+                unsigned long v = strtoul(p, &p, 16);
+                rvas[nrvas++] = v;
+                if (*p == ',') p++; else break;
+            }
+        }
+    }
+    if (nrvas == 0 || base == 0) return 0;
+    uintptr_t rva = pc - base;
+    for (int i = 0; i < nrvas; i++)
+        if (rvas[i] == rva) return 1;
+#endif
+    return 0;
+}
+
 static int emit_cpuid_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
 {
     uint8_t reloc[16];
@@ -836,6 +879,25 @@ static int emit_cpuid_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
     }
     if (total > 15) return 0;
     *window = total;
+
+    /* ── B-2056: RAW-сайты (PASS_TNP_CPUID_RAW_RVA) — честный cpuid,
+     * БЕЗ масок. Мотив: mimalloc-детект bun (0x51DADF8-кластер) со
+     * спуфнутым SSE4.2 уходит в рекурсивный SRW GPA-самодедлок
+     * (rcx=0x6AC8170 подтверждён HANGW), с честными значениями
+     * mimalloc работает (NOCPUID, 12с стартапа). Zig-детект
+     * (0x6510/0x6555/0xcfb0) продолжает получать спуф.               */
+    if (tnp_site_is_raw(s->pc)) {
+        e8(w, 0x0F); e8(w, 0xA2);            /* cpuid — честный            */
+        for (int i = 0; i < rcount; i++)
+            emit_reloc_insn(w, reloc + roff[i], rlen[i], 0,
+                            (uint64_t)(uintptr_t)(s->pc + 2) + roff[i], base);
+        e8(w, 0xE9);                         /* jmp site+total             */
+        int64_t back = (int64_t)(s->pc + total) -
+                       (int64_t)(base + w->n + 4);
+        if (back > 0x7FFFFFFFll || back < -0x7FFFFFFFll) return 0;
+        e32(w, (uint32_t)back);
+        return 1;
+    }
 
     e8(w, 0x41); e8(w, 0x52);            /* push r10                     */
     e8(w, 0x41); e8(w, 0x53);            /* push r11 — скретч (трейс/саблиф) */
