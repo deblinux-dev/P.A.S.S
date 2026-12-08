@@ -1213,17 +1213,25 @@ static int tnp_emit_cpuid_e9(tnp_site *s)
         getenv("PASS_TNP_LEAFD") != NULL ||
         getenv("PASS_TNP_CPUID_UD2") != NULL) return 0;
     uint8_t *mem = tnp_pool_reserve(s->pc, TNP_STUB_MAX);
-    if (mem == NULL) return 0;
+    if (mem == NULL) {
+        if (tnp__os.log != NULL) tnp__os.log(&tnp__os, "TNP: E9fail reserve\n");
+        return 0;
+    }
     wr_t w; w.b = mem; w.n = 0;
     int window = 0;
     if (!emit_cpuid_e9(&w, s, (uint64_t)(uintptr_t)mem, &window)) {
         tnp_stub_commit(mem, 0);
+        if (tnp__os.log != NULL) tnp__os.log(&tnp__os, "TNP: E9fail emit\n");
         return 0;
     }
     tnp_stub_commit(mem, (w.n + 15) & ~(size_t)15);
     uintptr_t old = s->stub;
     s->stub = (uintptr_t)mem;
-    if (!tnp_write_cpuid_jmp_patch(s, window)) { s->stub = old; return 0; }
+    if (!tnp_write_cpuid_jmp_patch(s, window)) {
+        s->stub = old;
+        if (tnp__os.log != NULL) tnp__os.log(&tnp__os, "TNP: E9fail patch\n");
+        return 0;
+    }
     /* дамп трамплина (B-2053 отладка). B-2055: gвард tnp__os.log —
      * без PASS_TNP_LOG os.log == NULL, вызов через NULL = SIGSEGV на
      * первом E9-сайте ЕЩЁ НА СКАНЕ (процесс гиб до main; на Windows
