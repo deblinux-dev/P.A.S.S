@@ -837,40 +837,83 @@ static void emit_reloc_insn(wr_t *w, const uint8_t *ins, int l, int cls,
     for (int i = 0; i < l; i++) e8(w, ins[i]);   /* непонятное — как есть  */
 }
 
-/* ──────────── B-2056: site-зависимый спуф ────────────
- * PASS_TNP_CPUID_RAW_RVA="rva1,rva2,..." (hex, RVA главного образа):
- * перечисленные CPUID-сайты отдаются ЧЕСТНО (трамплин без масок).
- * Мотив: mimalloc-детект bun (0x51DADF8-кластер) со спуфнутым
- * SSE4.2 уходит в рекурсивный SRW GPA-самодедлок (rcx=0x6AC8170,
- * подтверждено HANGW), с честными значениями mimalloc работает
- * (NOCPUID-прогон, 12с стартапа). Zig-детект продолжает получать
- * спуф → bun проходит свою проверку SSE4.2.                          */
-static int tnp_site_is_raw(uintptr_t pc)
+/* ──────────── B-2056/B-2058: site-зависимые списки RVA ────────────
+ * PASS_TNP_CPUID_RAW_RVA / PASS_TNP_XGETBV_RVA = "rva1,rva2,..."
+ * (hex, через запятую). B-2058:
+ *  • списки работают НА ОБЕИХ платформах (прежде env читался
+ *    только на Windows — риг НЕ МОГ тестировать RAW/xgetbv
+ *    трамплины вовсе);
+ *  • на Windows rva считается от базы главного образа
+ *    (GetModuleHandleA(NULL)); на Linux — от базы, заданной
+ *    оболочкой через tnp_stub_set_main_base() (риг = база
+ *    главного образа из dl_iterate_phdr); если база НЕ задана
+ *    (0) — значения трактуются как АБСОЛЮТНЫЕ адреса (тесты
+ *    stub_validate/e2e так адресуют свои слоты);
+ *  • ЗАЩИТА ОТ ЧУЖОГО БИНАРЯ: список применяется только если
+ *    байты сайта ДЕЙСТВИТЕЛЬНО соответствуют форме (0F A2 /
+ *    0F 01 D0) — иначе патч ушёл бы по неверному RVA в середину
+ *    живой инструкции (гипотеза AV на машине user).          */
+static uintptr_t tnp_main_base;      /* Linux: база образа для RVA-режима */
+void tnp_stub_set_main_base(uintptr_t base) { tnp_main_base = base; }
+
+static int tnp_env_rva_list(const char *name, uintptr_t *out, int max)
+{
+    char buf[512];
+#ifdef _WIN32
+    if (GetEnvironmentVariableA(name, buf, sizeof(buf)) == 0 ||
+        buf[0] == 0) return 0;
+#else
+    const char *env = getenv(name);
+    if (env == NULL || env[0] == 0) return 0;
+    snprintf(buf, sizeof(buf), "%s", env);
+#endif
+    char *p = buf;
+    int n = 0;
+    while (*p && n < max) {
+        char *end = p;
+        unsigned long v = strtoul(p, &end, 16);
+        if (end == p) break;
+        out[n++] = (uintptr_t)v;
+        p = end;
+        if (*p == ',') p++; else break;
+    }
+    return n;
+}
+
+static uintptr_t tnp_env_base(void)
 {
 #ifdef _WIN32
+    return (uintptr_t)GetModuleHandleA(NULL);
+#else
+    return tnp_main_base;
+#endif
+}
+
+/* байты сайта соответствуют форме? (защита от несовпадения бинаря) */
+static int tnp_bytes_match_form(const tnp_insn *d, const uint8_t *pc)
+{
+    if (d->len == 2)  return pc[0] == 0x0F && pc[1] == 0xA2;      /* cpuid */
+    if (d->len == 3)  return pc[0] == 0x0F && pc[1] == 0x01 && pc[2] == 0xD0;
+    return 0;
+}
+
+/* PASS_TNP_CPUID_RAW_RVA="rva,.." — перечисленные CPUID-сайты
+ * получают RAW-трамплин (честный cpuid + релокация, БЕЗ масок).
+ * Мотив B-2056: mimalloc-детект bun со спуфнутым SSE4.2 уходит в
+ * рекурсивный SRW-самодедлок; с честными значениями — работает. */
+static int tnp_site_is_raw(uintptr_t pc, const tnp_insn *d)
+{
     static int inited = 0;
-    static uintptr_t base;
     static uintptr_t rvas[64];
     static int nrvas;
     if (!inited) {
         inited = 1;
-        base = (uintptr_t)GetModuleHandleA(NULL);
-        char buf[512];
-        if (GetEnvironmentVariableA("PASS_TNP_CPUID_RAW_RVA", buf,
-                                    sizeof(buf)) > 0) {
-            char *p = buf;
-            while (*p && nrvas < 64) {
-                unsigned long v = strtoul(p, &p, 16);
-                rvas[nrvas++] = v;
-                if (*p == ',') p++; else break;
-            }
-        }
+        nrvas = tnp_env_rva_list("PASS_TNP_CPUID_RAW_RVA", rvas, 64);
     }
-    if (nrvas == 0 || base == 0) return 0;
-    uintptr_t rva = pc - base;
+    if (nrvas == 0 || !tnp_bytes_match_form(d, (const uint8_t *)pc)) return 0;
+    uintptr_t rva = pc - tnp_env_base();
     for (int i = 0; i < nrvas; i++)
         if (rvas[i] == rva) return 1;
-#endif
     return 0;
 }
 
@@ -904,7 +947,7 @@ static int emit_cpuid_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
      * (rcx=0x6AC8170 подтверждён HANGW), с честными значениями
      * mimalloc работает (NOCPUID, 12с стартапа). Zig-детект
      * (0x6510/0x6555/0xcfb0) продолжает получать спуф.               */
-    if (tnp_site_is_raw(s->pc)) {
+    if (tnp_site_is_raw(s->pc, &s->d)) {
         e8(w, 0x0F); e8(w, 0xA2);            /* cpuid — честный            */
         for (int i = 0; i < rcount; i++)
             emit_reloc_insn(w, reloc + roff[i], rlen[i], 0,
@@ -936,15 +979,28 @@ static int emit_cpuid_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
      *             затираются cpuid — свобода до cpuid);
      *   r10/r11 — сохранены push/pop выше.                          */
     if (trace) {
-        /* B-2057: SEQ = глобально монотонный счётчик (u32, сброс только
-         * при перезагрузке DLL). Прежний вариант писал в счётчик
-         * ЗАМАСКИРОВАННЫЙ индекс слота (and edx,RING-1 → seq обнулялся
-         * каждые RING вызовов; [CPUIDX] «seq сбрасывается между
-         * повторами»). Теперь: ebx = raw cnt; счётчик <- raw+1
-         * БЕЗ маски; слот = raw & RING-1 через r11d (скретч до саблифа).
-         * Запись расширена до {leaf, sub, tid, pad}: TID = gs:[0x48]
-         * (TEB ClientId.UniqueThread) — разделяет 5 потоков фазы A.
-         * EDX = скретч (выход cpuid, свобода до cpuid), EBX тоже.  */
+        /* B-2057/B-2058: SEQ = глобально монотонный счётчик (u32, сброс
+         * только при перезагрузке DLL). Запись {leaf, sub, tid, pad}:
+         * TID = gs:[0x48] (TEB ClientId.UniqueThread) — разделяет 5
+         * потоков фазы A. EDX = скретч (выход cpuid, свобода до
+         * cpuid), EBX тоже.
+         * B-2058-ФИКСЫ адресации (доказано tests/trace_seq_probe.c):
+         *  1) слот = (raw & RING-1)*16: shl r11d,1 + [r10+r11*8] с
+         *     REX 0x43 (X+B). Прежний REX 0x41 не содержал REX.X —
+         *     индексом служил СЫРОЙ rbx: записи смешивались парами
+         *     (каждая чётная затирала поле tid предыдущей), а после
+         *     32768 вызовов смещение raw*8 ВЫХОДИЛО за 256КБ кольца
+         *     — порча соседних статик libtnp (латентный краш
+         *     длинных трейс-прогонов);
+         *  2) TID: АБСОЛЮТНАЯ gs-адресация (65 8B 14 25 48 00 00 00);
+         *     прежние байты 65 8B 15 48 00 00 00 декодируются как
+         *     gs-префикс к RIP-относительному чтению (сегмент при
+         *     RIP-relative игнорируется) — читались байты САМОГО
+         *     трамплина, tid= был константным мусором. На Linux
+         *     (база GS=0) абсолютное чтение = SIGSEGV → tid=0
+         *     (согласовано с C-путём tnp_trace_push);
+         *  3) pad (+12) теперь записывается нулём явно — раньше поле
+         *     оставалось со значением от прошлой записи кольца.      */
         e8(w, 0x49); e8(w, 0xBA);                    /* movabs r10, ring  */
         e64(w, (uint64_t)(uintptr_t)tnp_trace_ring);
         e8(w, 0x49); e8(w, 0xBB);                    /* movabs r11, cnt   */
@@ -956,14 +1012,21 @@ static int emit_cpuid_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
         e8(w, 0x41); e8(w, 0x89); e8(w, 0xDB);       /* mov r11d,ebx      */
         e8(w, 0x41); e8(w, 0x81); e8(w, 0xE3);       /* and r11d,RING-1   */
         e32(w, TNP_TRACE_RING - 1);
-        e8(w, 0x41); e8(w, 0x89); e8(w, 0x04);       /* mov [r10+r11*8],  */
+        e8(w, 0x41); e8(w, 0xC1); e8(w, 0xE3); e8(w, 0x01); /* shl r11d,1 */
+        e8(w, 0x43); e8(w, 0x89); e8(w, 0x04);       /* mov [r10+r11*8],  */
         e8(w, 0xDA);                                 /*      eax (leaf)   */
-        e8(w, 0x41); e8(w, 0x89); e8(w, 0x4C);       /* mov [r10+r11*8+4],*/
+        e8(w, 0x43); e8(w, 0x89); e8(w, 0x4C);       /* mov [r10+r11*8+4],*/
         e8(w, 0xDA); e8(w, 0x04);                    /*      ecx (sub)    */
-        e8(w, 0x65); e8(w, 0x8B); e8(w, 0x15);       /* mov edx,gs:[0x48] */
-        e32(w, 0x48);                                /*      (=TID)       */
-        e8(w, 0x41); e8(w, 0x89); e8(w, 0x54);       /* mov [r10+r11*8+8],*/
+#ifdef _WIN32
+        e8(w, 0x65); e8(w, 0x8B); e8(w, 0x14);       /* mov edx,gs:[0x48] */
+        e8(w, 0x25); e32(w, 0x48);                   /*  (АБСОЛЮТНО=TID)  */
+#else
+        e8(w, 0x31); e8(w, 0xD2);                    /* xor edx,edx (tid=0) */
+#endif
+        e8(w, 0x43); e8(w, 0x89); e8(w, 0x54);       /* mov [r10+r11*8+8],*/
         e8(w, 0xDA); e8(w, 0x08);                    /*      edx (tid)    */
+        e8(w, 0x43); e8(w, 0xC7); e8(w, 0x44);       /* mov [r10+r11*8+12],*/
+        e8(w, 0xDA); e8(w, 0x0C); e32(w, 0);         /*      0 (pad)      */
         e8(w, 0x41); e8(w, 0x89); e8(w, 0xC2);       /* mov r10d,eax —
                                      * перезагрузка ЛЕАФА диспетчеру   */
     }
@@ -1062,39 +1125,28 @@ static int emit_cpuid_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
     return 1;
 }
 
-/* ── B-2057: xgetbv в трассу (B-2055 п.4) ──
+/* ── B-2057/B-2058: xgetbv в трассу (B-2055 п.4) ──
  * XCR0 — единственная ЧЕСТНАЯ величина в спуфнутой среде, детекты
  * ветвятся по ней, но xgetbv невидим CPUID-кольцу. Записи с маркер-
  * листом 0xF01D0: sub = XCR0.hi, pad = XCR0.lo, tid — от какой нити.
  * PASS_TNP_XGETBV_RVA="rva,..." (hex, RVA главного образа) — список
  * сайтов 0F 01 D0 для E9-трамплина (bun 1.4.5: mi-детект 0x51daf2d).
- * Без env сайты xgetbv НЕ трогаются (выполняются честно).          */
-static int tnp_site_is_xg(uintptr_t pc)
+ * Без env сайты xgetbv НЕ трогаются (выполняются честно).
+ * B-2058: env работает на ОБЕИХ платформах (Linux-риг раньше вообще
+ * не мог тестировать этот трамплин — env читался только на Windows). */
+static int tnp_site_is_xg(uintptr_t pc, const tnp_insn *d)
 {
-#ifdef _WIN32
     static int inited = 0;
-    static uintptr_t base;
     static uintptr_t rvas[64];
     static int nrvas;
     if (!inited) {
         inited = 1;
-        base = (uintptr_t)GetModuleHandleA(NULL);
-        char buf[512];
-        if (GetEnvironmentVariableA("PASS_TNP_XGETBV_RVA", buf,
-                                    sizeof(buf)) > 0) {
-            char *p = buf;
-            while (*p && nrvas < 64) {
-                unsigned long v = strtoul(p, &p, 16);
-                rvas[nrvas++] = v;
-                if (*p == ',') p++; else break;
-            }
-        }
+        nrvas = tnp_env_rva_list("PASS_TNP_XGETBV_RVA", rvas, 64);
     }
-    if (nrvas == 0 || base == 0) return 0;
-    uintptr_t rva = pc - base;
+    if (nrvas == 0 || !tnp_bytes_match_form(d, (const uint8_t *)pc)) return 0;
+    uintptr_t rva = pc - tnp_env_base();
     for (int i = 0; i < nrvas; i++)
         if (rvas[i] == rva) return 1;
-#endif
     return 0;
 }
 
@@ -1121,19 +1173,27 @@ static int emit_xgetbv_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
     if (total > 15) return 0;
     *window = total;
 
-    e8(w, 0x9C);                         /* pushfq — and-ы ниже меняют флаги */
+    /* B-2058-ФИКС КАДРА: rax/rdx — ВЫХОДЫ xgetbv (XCR0.lo/hi) — их
+     * НЕЛЬЗЯ push/pop вокруг инструкции: прежний кадр восстанавливал
+     * ДО-xgetbv значения, и релоцированный хвост (shl rdx,0x20 /
+     * or rdx,rax — как в mi-детекте bun 0x51daf30) считал МУСОР,
+     * теряя XCR0 полностью. Скетчи теперь ТОЛЬКО r10/r11/rbx/rcx
+     * (все push'нуты и восстановлены).                          */
+    e8(w, 0x9C);                         /* pushfq — and/shl ниже меняют флаги */
     e8(w, 0x41); e8(w, 0x52);            /* push r10                     */
     e8(w, 0x41); e8(w, 0x53);            /* push r11                     */
     e8(w, 0x53);                         /* push rbx                     */
     e8(w, 0x51);                         /* push rcx                     */
-    e8(w, 0x52);                         /* push rdx                     */
-    e8(w, 0x50);                         /* push rax                     */
     e8(w, 0x0F); e8(w, 0x01); e8(w, 0xD0);  /* xgetbv: edx:eax = XCR0    */
     if (trace) {
-        /* запись {0xF01D0, XCR0.hi, tid, XCR0.lo}: edx/eax после
-         * xgetbv ещё живы — пишем до pop; r10/r11/rbx/rcx = скретчи
-         * (сохранены push'ами выше). EDX перезаписывается tid'ом
-         * ПОСЛЕ записи hi.                                             */
+        /* запись {0xF01D0, XCR0.hi, tid, XCR0.lo}: edx/eax (XCR0)
+         * живы до конца блока; счётчик/слот — ebx/r11; rcx — raw+1
+         * (push'нут, восстановится); tid — ebx (Windows: gs:[0x48]
+         * АБСОЛЮТНО; Linux: 0). B-2058-ФИКС: слот = (raw & RING-1)*16
+         * через [r10+r11*8] с REX 0x43 (X+B) — индекс r11, НЕ сырой
+         * rbx (прежний REX 0x41 без REX.X индексировал сырым счёт-
+         * чиком: записи смешивались парами, после 32768 вызовов —
+         * выход за пределы кольца, порча соседних статик libtnp).  */
         e8(w, 0x49); e8(w, 0xBA);                    /* movabs r10, ring  */
         e64(w, (uint64_t)(uintptr_t)tnp_trace_ring);
         e8(w, 0x49); e8(w, 0xBB);                    /* movabs r11, cnt   */
@@ -1145,20 +1205,23 @@ static int emit_xgetbv_e9(wr_t *w, tnp_site *s, uint64_t base, int *window)
         e8(w, 0x41); e8(w, 0x89); e8(w, 0xDB);       /* mov r11d,ebx      */
         e8(w, 0x41); e8(w, 0x81); e8(w, 0xE3);       /* and r11d,RING-1   */
         e32(w, TNP_TRACE_RING - 1);
-        e8(w, 0x41); e8(w, 0xC7); e8(w, 0x04);       /* mov [r10+r11*8],  */
+        e8(w, 0x41); e8(w, 0xC1); e8(w, 0xE3); e8(w, 0x01); /* shl r11d,1 */
+        e8(w, 0x43); e8(w, 0xC7); e8(w, 0x04);       /* mov [r10+r11*8],  */
         e8(w, 0xDA);                                 /*      imm32:       */
         e32(w, TNP_TRACE_XGETBV);                    /*      маркер       */
-        e8(w, 0x41); e8(w, 0x89); e8(w, 0x54);       /* mov [r10+r11*8+4],*/
+        e8(w, 0x43); e8(w, 0x89); e8(w, 0x54);       /* mov [r10+r11*8+4],*/
         e8(w, 0xDA); e8(w, 0x04);                    /*      edx (XCR0.hi)*/
-        e8(w, 0x41); e8(w, 0x89); e8(w, 0x44);       /* mov [r10+r11*8+12],*/
+#ifdef _WIN32
+        e8(w, 0x65); e8(w, 0x8B); e8(w, 0x1C);       /* mov ebx,gs:[0x48] */
+        e8(w, 0x25); e32(w, 0x48);                   /*  (АБСОЛЮТНО)      */
+#else
+        e8(w, 0x31); e8(w, 0xDB);                    /* xor ebx,ebx (tid=0) */
+#endif
+        e8(w, 0x43); e8(w, 0x89); e8(w, 0x5C);       /* mov [r10+r11*8+8],*/
+        e8(w, 0xDA); e8(w, 0x08);                    /*      ebx (tid)    */
+        e8(w, 0x43); e8(w, 0x89); e8(w, 0x44);       /* mov [r10+r11*8+12],*/
         e8(w, 0xDA); e8(w, 0x0C);                    /*      eax (XCR0.lo)*/
-        e8(w, 0x65); e8(w, 0x8B); e8(w, 0x15);       /* mov edx,gs:[0x48] */
-        e32(w, 0x48);
-        e8(w, 0x41); e8(w, 0x89); e8(w, 0x54);       /* mov [r10+r11*8+8],*/
-        e8(w, 0xDA); e8(w, 0x08);                    /*      edx (tid)    */
     }
-    e8(w, 0x58);                         /* pop rax                      */
-    e8(w, 0x5A);                         /* pop rdx                      */
     e8(w, 0x59);                         /* pop rcx                      */
     e8(w, 0x5B);                         /* pop rbx                      */
     e8(w, 0x41); e8(w, 0x5B);            /* pop r11                      */
@@ -1255,7 +1318,7 @@ static int tnp_emit_cpuid_e9(tnp_site *s)
  * (выполняется честно, ud2-ловушка НЕ ставится).                  */
 static int tnp_emit_xgetbv_e9(tnp_site *s)
 {
-    if (!tnp_site_is_xg(s->pc)) return 0;
+    if (!tnp_site_is_xg(s->pc, &s->d)) return 0;
     uint8_t *mem = tnp_pool_reserve(s->pc, TNP_STUB_MAX);
     if (mem == NULL) return 0;
     wr_t w; w.b = mem; w.n = 0;

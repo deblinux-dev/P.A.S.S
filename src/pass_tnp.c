@@ -972,6 +972,62 @@ static void tnp_dump_thread(DWORD tid, HANDLE th)
                           (unsigned long)tid,
                           r0 ? v0 : 0, r1 ? v1 : 0, r2 ? v2 : 0, r0, r1, r2);
     }
+    /* B-2058: TEB-пробы потока (решающие по анализу второй ИИ,
+     * scripts/b2058_АНАЛИЗ.md §0/§7):
+     *  - TEB+0x1780 = TlsExpansionSlots; [exp+0x1FF8] = expansion[1023]
+     *    (=raw TLS-индекс 1087) — «один qword решает всё» для fallback-
+     *    модели мусорного theap; [exp+0x1FF0] = expansion[1022] (P1-
+     *    патч читает его); NULL массив ⇒ фолбэк NULL ⇒ канал другой;
+     *  - TEB+0x58 = массив static-TLS; [arr+0] = блок модуля-владельца
+     *    индекса 0 (bun.exe vs pass_tnp.dll — канал смещённого индекса);
+     *  - сам TEB потока — сверка с once-словом 0x6AC8168 (RVA+база):
+     *    владелец process-init = remote-поток инжектора (§0) доказан,
+     *    если once.tid не совпадает ни с одним живым TEB дампа.        */
+    {
+        typedef LONG (WINAPI *tnp_NtQIT_t)(HANDLE, LONG, PVOID, ULONG, PULONG);
+        static tnp_NtQIT_t pNtQIT;
+        if (pNtQIT == NULL) {
+            HMODULE nt = GetModuleHandleA("ntdll.dll");
+            if (nt != NULL)
+                pNtQIT = (tnp_NtQIT_t)(void *)GetProcAddress(
+                             nt, "NtQueryInformationThread");
+        }
+        if (pNtQIT != NULL) {
+            /* THREAD_BASIC_INFORMATION (локально, без winternl.h):
+             * x64: ExitStatus(LONG+pad) TebBaseAddress ClientId{2} ... */
+            struct tnp_tbi_s {
+                PVOID ExitStatus;
+                PVOID TebBaseAddress;
+                struct { PVOID UniqueProcess; PVOID UniqueThread; } ClientId;
+                PVOID AffinityMask, Priority, BasePriority;
+            } tbi;
+            memset(&tbi, 0, sizeof(tbi));
+            if (pNtQIT(th, 0 /* ThreadBasicInformation */,
+                       &tbi, (ULONG)sizeof(tbi), NULL) == 0) {
+                uintptr_t teb = (uintptr_t)tbi.TebBaseAddress;
+                uint64_t exparr = 0, e1023 = 0, e1022 = 0, tlsarr = 0, tls0 = 0;
+                uintptr_t cp = 0;
+                int re = tnp_read_qword(teb + 0x1780, &exparr, &cp);
+                if (re && exparr != 0) {
+                    (void)tnp_read_qword((uintptr_t)exparr + 0x1FF8, &e1023, &cp);
+                    (void)tnp_read_qword((uintptr_t)exparr + 0x1FF0, &e1022, &cp);
+                }
+                int rt = tnp_read_qword(teb + 0x58, &tlsarr, &cp);
+                if (rt && tlsarr != 0)
+                    (void)tnp_read_qword((uintptr_t)tlsarr, &tls0, &cp);
+                tnp_hangwatch_log("[HANGW] tid=%lu teb=%I64x exp=%I64x e1023=%I64x e1022=%I64x tls0=%I64x\r\n",
+                                  (unsigned long)tid,
+                                  (unsigned long long)teb,
+                                  re ? exparr : 0,
+                                  (re && exparr != 0) ? e1023 : 0,
+                                  (re && exparr != 0) ? e1022 : 0,
+                                  (rt && tlsarr != 0) ? tls0 : 0);
+            } else {
+                tnp_hangwatch_log("[HANGW] tid=%lu NtQIT отказ\r\n",
+                                  (unsigned long)tid);
+            }
+        }
+    }
     tnp_hw_busy = 0;
     if (!c.Rsp) return;
     /* скан стека: адреса модулей = вероятные фреймы вызова;

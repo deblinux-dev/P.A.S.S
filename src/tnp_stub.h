@@ -52,6 +52,13 @@ int       tnp_write_int3_patch(tnp_site *s);
 int       tnp_write_cpuid_jmp_patch(tnp_site *s, int window); /* B-2053 */
 void      tnp_stub_reset(void);                   /* тесты          */
 
+/* B-2058: база главного образа для RVA-режима env-списков
+ * (PASS_TNP_CPUID_RAW_RVA / PASS_TNP_XGETBV_RVA) на Linux-риге.
+ * Windows-оболочка базу не задаёт (использует GetModuleHandleA(NULL)
+ * внутри tnp_stub.c). База 0 = значения env трактуются как АБСОЛЮТ-
+ * ные адреса (режим тестов stub_validate).                        */
+void      tnp_stub_set_main_base(uintptr_t base);
+
 /* привязка ОС-адаптера (вызывает tnp_core_init) */
 void      tnp_stub_bind_os(const tnp_os_t *os);
 /* коммит использованной части резерва пула */

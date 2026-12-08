@@ -40,6 +40,7 @@
 #include <stdarg.h>
 
 #include "tnp_core.h"
+#include "tnp_stub.h"   /* B-2058: tnp_stub_set_main_base (RVA-режим env) */
 
 /* ── лог ── */
 static FILE *g_log;
@@ -780,6 +781,11 @@ static int phdr_cb(struct dl_phdr_info *info, size_t sz, void *data)
     struct scan_ctx *ctx = (struct scan_ctx *)data;
     int is_main = (info->dlpi_name == NULL || info->dlpi_name[0] == 0);
     if (!is_main && !ctx->libs) return 0;
+    /* B-2058: база главного образа для RVA-режима env-списков
+     * (PASS_TNP_CPUID_RAW_RVA / PASS_TNP_XGETBV_RVA) — прежде эти
+     * env-ключи читались ТОЛЬКО на Windows, риг не мог тестировать
+     * RAW/xgetbv-трамплины вовсе. */
+    if (is_main) tnp_stub_set_main_base((uintptr_t)info->dlpi_addr);
     for (int i = 0; i < info->dlpi_phnum; i++) {
         const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
         if (is_main && ph->p_type == PT_GNU_EH_FRAME) {

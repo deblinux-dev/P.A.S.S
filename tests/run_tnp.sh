@@ -131,6 +131,22 @@ else
     bad "CPUID_TRACE: пробник не дошёл"
 fi
 
+# B-2058: строгая проверка кольца — 1:1 (leaf,sub) записей, seq
+# глобально монотонен, переполнение >32768 вызовов не портит записи
+# (регрессия B-2058: слот считался raw*8 без REX.X — записи
+# смешивались парами и уходили за 256КБ кольца).
+echo "── trace_seq_probe: 1:1 + seq + переполнение кольца (B-2058)"
+gcc -O2 $FL -o trace_seq_probe "$HERE/trace_seq_probe.c" -ldl \
+    || { bad "сборка trace_seq_probe"; exit 2; }
+PASS_TNP_EAGER=1 PASS_TNP_CPUID_TRACE=1 \
+    LD_PRELOAD="$LIB" ./trace_seq_probe > ts_probe.out 2>&1
+if [ $? -eq 0 ] && grep -q "trace-seq: ИТОГ OK" ts_probe.out; then
+    ok "trace_seq_probe: 1:1-записи + монотонный seq + 40000-переполнение"
+else
+    bad "trace_seq_probe"
+    head -10 ts_probe.out
+fi
+
 echo "── bench_tnp smoke: контрольные суммы native vs TNP"
 gcc -O2 $FL -o bench_tnp "$HERE/bench_tnp.c" || { bad "сборка bench_tnp"; exit 2; }
 ./bench_tnp > b_native.txt 2>&1
