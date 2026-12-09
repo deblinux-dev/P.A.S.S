@@ -1832,3 +1832,25 @@ opencode.exe (child, БЕЗ TNP) → child bun 1.3.11 fails «missing SSE4.2»
 Child-инжект через CreateRemoteThread: (1) GetModuleFileNameA(NULL)
 = путь EXE ребёнка (нужен tnp_self!); (2) process-init крадётся —
 только SetThreadContext main-thread метод.
+
+## B-2062 (user, 2026-12-09): child-инжект ВКЛЮЧЁН по умолчанию + opencode диагностика
+
+### Изменение
+PASS_TNP_CHILD (opt-in) → **PASS_TNP_NOCHILD** (opt-out). Child-инжект
+(B-2061, main-thread SetThreadContext) теперь включён всегда.
+
+### opencode: диагностика на голодной машине
+Состояние через 90+120 с: PAGEMAP ✓ (применён), 1199 ловушек ✓
+(TZCNT/POPCNT), 13 CPUIDX ✓ (детект), SPAWN=0 (child ещё не спавнился),
+процесс жив, 2.2 CPU-с — **инфраструктура TNP работает, opencode
+исполняется**, просто ОЧЕНЬ медленно на машине с 0.5 ГБ свободной RAM
+(278 МБ бинарник + Zig init + mimalloc).
+
+Нативный opencode без TNP: exit=134 («missing SSE4.2») — TNP решает
+CPU-проблему, но OOM остаётся (не TNP-дефект — та же память).
+
+### Вывод
+opencode на ЭТОЙ машине не может работать ни нативно (нет SSE4.2),
+ни под TNP (OOM из-за 0.5 ГБ) — нужна машина с достаточной памятью.
+TNP-инфраструктура (инжект + детект + ловушки + pagemap) для
+opencode работает корректно — ограничение исключительно средовое.

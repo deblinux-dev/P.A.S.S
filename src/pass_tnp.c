@@ -1,4 +1,4 @@
-﻿/* ============================================================
+/* ============================================================
  * P.A.S.S. TNP РІР‚вЂќ Windows-Р С•Р В±Р С•Р В»Р С•РЎвЂЎР С”Р В° (Р С—РЎР‚Р С•Р Т‘Р В°Р С”РЎв‚¬Р Р… РЎР‚Р ВµР В¶Р С‘Р С trap-and-patch).
  * ------------------------------------------------------------
  * Р СћР С•Р Р…Р С”Р С‘Р в„– РЎРѓР В»Р С•Р в„– Р Р…Р В°Р Т‘ Р С—Р С•РЎР‚РЎвЂљР В°РЎвЂљР С‘Р Р†Р Р…РЎвЂ№Р С РЎРЏР Т‘РЎР‚Р С•Р С (src/tnp_core.c + tnp_stub.c):
@@ -1467,7 +1467,10 @@ static void tnp_init(void)
     /* Р С‘Р Р…Р В¶Р ВµР С”РЎвЂљ Р Р† Р Т‘Р ВµРЎвЂљР ВµР в„– Р С—Р С•Р С”Р В° opt-in: IAT-РЎвЂ¦РЎС“Р С” CreateProcessW/A Р Р†РЎвЂ№Р В·РЎвЂ№Р Р†Р В°Р ВµРЎвЂљ
        Р С”РЎР‚Р В°РЎв‚¬ CreateProcessW Р Р† РЎРѓР С‘РЎРѓРЎвЂљР ВµР СР Вµ (kernelbase+0x68f2, rcx=3) РІР‚вЂќ
        TODO v2: РЎР‚Р В°Р В·Р С•Р В±РЎР‚Р В°РЎвЂљРЎРЉРЎРѓРЎРЏ Р С‘ Р Р†Р С”Р В»РЎР‹РЎвЂЎР С‘РЎвЂљРЎРЉ Р С—Р С• РЎС“Р СР С•Р В»РЎвЂЎР В°Р Р…Р С‘РЎР‹ */
-    if (GetEnvironmentVariableA("PASS_TNP_CHILD", NULL, 0) > 0) {
+    /* B-2062: child-инжект ВКЛЮЧЁН по умолчанию (opencode spawns себя
+       как child — без инжекта child bun fails «missing SSE4.2» и
+       родитель вечно ждёт IPC). Отключение: PASS_TNP_NOCHILD=1.        */
+    if (GetEnvironmentVariableA("PASS_TNP_NOCHILD", NULL, 0) == 0) {
         tnp_iat_hook("CreateProcessW", (FARPROC)tnp_CreateProcessW_hook,
                      &tnp_real_CreateProcessW);
         tnp_iat_hook("CreateProcessA", (FARPROC)tnp_CreateProcessA_hook,
