@@ -1795,3 +1795,40 @@ SetThreadContext-entry-stub.
 проверить на нормальной памяти; bun 1.4.4 выжил только с генпоиском
 (фикс. RVA 1.4.5 не совпали); CPUIDX=0 при рабочем E9 (мелкий баг
 следа при main-thread инжекте).
+
+## B-2061 (user, 2026-12-09): opencode — child-инжект работает (root+child оба instrumented)
+
+### Диагностика: opencode spawns САМ СЕБЯ как child
+opencode.exe (278MB, TNP-instrumented родитель) → CreateProcess →
+opencode.exe (child, БЕЗ TNP) → child bun 1.3.11 fails «missing SSE4.2»
+→ child ждёт/умирает → родитель вечно ждёт ответа child → 0% CPU.
+
+### ФИКС: tnp_inject переписан (B-2061)
+Два бага старого child-инжекта:
+1. GetModuleFileNameA(NULL) = путь EXE ребёнка (не pass_tnp.dll!)
+   → LoadLibraryA грузил не тот модуль;
+2. CreateRemoteThread крадёт process-init ребёнка (mimalloc once на
+   remote-потоке → тот же GPA-самодедлок, B-2059).
+
+Новый путь (main-thread метод, как B-2059 для лаунчера):
+- pi->hThread ребёнка suspended на системной точке;
+- NtQueryInformationProcess → PEB → ImageBase → entry RVA;
+- VirtualAllocEx path string + entry-stub (LoadLibraryA + jmp entry);
+- SetThreadContext(Rip = stub);
+- resume: LdrpInitializeProcess + TLS-callbacks на ПЕРВОМ потоке
+  ребёнка (mimalloc once завершается нативно) → стаб → LoadLibraryA
+  pass_tnp.dll (tnp_self — путь нашего DLL!) → tnp_init (скан +
+  PAGEMAP-FIX) → jmp entry → ребёнок instrumented.
+
+### Результат (bun-1.4.5 + opencode с PASS_TNP_CHILD=1)
+- bun 1.4.5: CPUIDX=5, PAGEMAP×1 — работает как раньше ✓
+- opencode: **PAGEMAP×2** (родитель + ребёнок оба instrumented!),
+  1200 ловушек, 13 CPUIDX — child-инжект работает ✓
+- opencode --version на голодной машине (0.5 ГБ, 278МБ бинарник +
+  sidecar-цепочка) не завершился за 600 с — проверить на нормальной
+  памяти. Инфраструктура child-инжекта работает.
+
+### Правило (в шпаргалку)
+Child-инжект через CreateRemoteThread: (1) GetModuleFileNameA(NULL)
+= путь EXE ребёнка (нужен tnp_self!); (2) process-init крадётся —
+только SetThreadContext main-thread метод.
