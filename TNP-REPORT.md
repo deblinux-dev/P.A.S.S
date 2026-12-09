@@ -1724,3 +1724,49 @@ PASS_TNP_EAGER=1 PASS_TNP_LOG=<лог> PASS_TNP_CPUID_TRACE=1 PASS_TNP_HANGSEC=1
 - Следующий шаг (B-2059): по исходу п.1/п.2 ЗАПУСКА — либо подтверждение
   §0 рантаймом (→ смена механизма инжекта, §6), либо fallback-канал
   (→ P1 закрывает; при неудаче — static-TLS канал §0/§2.2).
+
+## B-2059 (user, 2026-12-09): ДЕДЛОК ПОБЕЖДЁН — main-thread инжект (entry-stub через SetThreadContext)
+
+**Корень детлока подтверждён экспериментально (B-2058 модель 3)**:
+CreateRemoteThread(LoadLibraryA) при CREATE_SUSPENDED заставляет
+LdrpInitializeProcess + TLS-callback bun (_mi_auto_process_init =
+mimalloc once) исполняться на REMOTE-потоке инжектора; настоящий main
+становится «вторым потоком» → его lazy mi_thread_init ждёт once-SRW,
+держателем которого является сам процесс-init путь → самодедлок.
+P1/P2-патчи bun не помогли (оба проверены: индекс 0x3fe в рантайме,
+je→jmp — детлок тот же) — потому что проблема НЕ в mimalloc-данных,
+а в ТОМ, КАКОЙ ПОТОК исполняет init.
+
+**ФИКС (tools/pass_launcher.c, pass_tnp_inject_mainthread)**: инжект
+без CreateRemoteThread вообще. Rip главного потока (SetThreadContext,
+поток ещё suspended на системной точке) → entry-stub в целевом
+процессе: `sub rsp,0x28; movabs rcx,path; movabs rax,LoadLibraryA;
+call rax; add rsp,0x28; movabs rax,entry; jmp rax`. Итог:
+- LdrpInitializeProcess + TLS-callbacks (mimalloc once) исполняются
+  на ПЕРВОМ (настоящем main) потоке как нативно — once ЗАВЕРШАЕТСЯ;
+- DLL грузится тем же main-потоком (LoadLibraryA из стаба), скан
+  идёт до первого bun-кода; код приложения не модифицируется;
+- resume → bun стартует с запатченным CPUID.
+
+**РЕЗУЛЬТАТ: bun 1.4.5 std --version — ДЕДЛОКА НЕТ**: mimalloc once
+завершается, детект проходит, **11 ловушек (TZCNT/POPCNT, фаза B)
+обработаны**, 6-34 с работы, завершение fail-fast на **РЕАЛЬНОМ OOM**
+(mimalloc: «memory allocation of 8948 bytes failed» — машина user
+живёт на 0.47-1.4 ГБ свободной RAM / коммите; среда, не дефект).
+Регрессии: cmd OK, bun 1.2.14 OK, probe — tnp_probe.exe был вычищен
+из Temp (GLE=2 — пересобрать), не связано.
+
+### Остатки/хвосты (второй ИИ)
+1. CPUIDX=0 при работающих E9-трамплинах — ринг не пишется/дрэн не
+   печатает при новом инжекте (мелкий баг следа, диагностика).
+2. Нативный тест на реальном SSE4.2-железе (runbook п.1) — теперь
+   чисто для паспорта (детлок снят сменой инжекта).
+3. opencode-npm под новым инжектом — не прогонялся (RAM-голод машины).
+4. MIMALLOC_*-тюнинг (RESERVE_HWM и пр.) — на голодных машинах.
+5. Тег v0.2.11 — после зелёного прогона bun на неголодной машине/риге.
+
+### Правило инжекта (новое, в шпаргалку)
+Инжект DLL в CREATE_SUSPENDED-процесс через CreateRemoteThread крадёт
+process-init (TLS-callbacks!) у основного потока — для образов с
+инициализацией в TLS-callbacks (mimalloc 3.x) это фатально. Только
+SetThreadContext-entry-stub.

@@ -244,6 +244,107 @@ static BOOL pass_tnp_inject(HANDLE hproc, const char *dllpath)
     VirtualFreeEx(hproc, rem, 0, MEM_RELEASE);
     return TRUE;
 }
+
+/* ── B-2059: инжект БЕЗ CreateRemoteThread ──────────────────────────
+ * CreateRemoteThread(LoadLibraryA) при CREATE_SUSPENDED крадёт
+ * process-init: LdrpInitializeProcess + TLS-callback bun
+ * (_mi_auto_process_init = mimalloc once) исполняются на remote-потоке
+ * инжектора, настоящий main становится «вторым потоком» → lazy
+ * mi_thread_init → AcquireSRW на собственный once-SRW → самодедлок
+ * (B-2050…B-2058, P1/P2 не помогли).
+ *
+ * Новый механизм: main-поток САМ грузит DLL. Ставим Rip главного
+ * потока на entry-stub (LoadLibraryA → jmp на entry); process-init
+ * (LdrpInitializeProcess + TLS-callbacks) исполняется на первом
+ * потоке как нативно ДО нашего стаба; скан — тоже на main-потоке;
+ * bun-код стартует уже с запатченным CPUID. Код приложения не
+ * модифицируется вовсе (никаких rel32-проблем).                     */
+static BOOL pass_tnp_inject_mainthread(HANDLE hproc, HANDLE hthread,
+                                       const char *dllpath)
+{
+    typedef LONG (WINAPI *pNQIP)(HANDLE, ULONG, void *, ULONG, ULONG *);
+    pNQIP NtQIP = (pNQIP)GetProcAddress(GetModuleHandleA("ntdll.dll"),
+                                        "NtQueryInformationProcess");
+    if (NtQIP == NULL) return FALSE;
+    /* PROCESS_BASIC_INFORMATION: ExitStatus(8) PebBaseAddress(8) ... */
+    unsigned char pbi[48];
+    ULONG rlen = 0;
+    if (NtQIP(hproc, 0 /*ProcessBasicInformation*/, pbi, sizeof(pbi),
+              &rlen) != 0) return FALSE;
+    ULONG_PTR peb, base = 0;
+    memcpy(&peb, pbi + 8, sizeof(peb));
+    if (peb == 0) return FALSE;
+    ULONG_PTR imgbase = 0;
+    if (!ReadProcessMemory(hproc, (LPCVOID)(peb + 0x10), &imgbase,
+                           sizeof(imgbase), NULL) || imgbase == 0)
+        return FALSE;
+    base = imgbase;
+    /* entry RVA: base+0x3C → e_lfanew; +0x28 = AddressOfEntryPoint   */
+    unsigned char pe[8];
+    if (!ReadProcessMemory(hproc, (LPCVOID)(base + 0x3C), pe, 4, NULL))
+        return FALSE;
+    LONG e_lfanew;
+    memcpy(&e_lfanew, pe, 4);
+    DWORD entry_rva = 0;
+    if (!ReadProcessMemory(hproc, (LPCVOID)(base + e_lfanew + 0x28),
+                           &entry_rva, 4, NULL)) return FALSE;
+    ULONG_PTR entry = base + entry_rva;
+    FARPROC lla = GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                 "LoadLibraryA");
+    if (lla == NULL) return FALSE;
+
+    SIZE_T plen = strlen(dllpath) + 1;
+    LPVOID rem = VirtualAllocEx(hproc, NULL, plen, MEM_COMMIT,
+                                PAGE_READWRITE);
+    if (rem == NULL) return FALSE;
+    if (!WriteProcessMemory(hproc, rem, dllpath, plen, NULL)) {
+        VirtualFreeEx(hproc, rem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    /* стаб: sub rsp,0x28; movabs rcx,path; movabs rax,LLA; call rax;
+       add rsp,0x28; movabs rax,entry; jmp rax                          */
+    unsigned char st[64];
+    size_t n = 0;
+    st[n++]=0x48; st[n++]=0x83; st[n++]=0xEC; st[n++]=0x28;   /* sub rsp  */
+    st[n++]=0x48; st[n++]=0xB9;                               /* movabs rcx */
+    memcpy(st+n, &rem, 8); n += 8;
+    st[n++]=0x48; st[n++]=0xB8;                               /* movabs rax */
+    uintptr_t la = (uintptr_t)lla;
+    memcpy(st+n, &la, 8); n += 8;
+    st[n++]=0xFF; st[n++]=0xD0;                               /* call rax   */
+    st[n++]=0x48; st[n++]=0x83; st[n++]=0xC4; st[n++]=0x28;   /* add rsp    */
+    st[n++]=0x48; st[n++]=0xB8;                               /* movabs rax */
+    uintptr_t en = (uintptr_t)entry;
+    memcpy(st+n, &en, 8); n += 8;
+    st[n++]=0xFF; st[n++]=0xE0;                               /* jmp rax    */
+
+    LPVOID stub = VirtualAllocEx(hproc, NULL, 4096, MEM_COMMIT,
+                                 PAGE_EXECUTE_READWRITE);
+    if (stub == NULL) { VirtualFreeEx(hproc, rem, 0, MEM_RELEASE); return FALSE; }
+    if (!WriteProcessMemory(hproc, stub, st, n, NULL)) {
+        VirtualFreeEx(hproc, stub, 0, MEM_RELEASE);
+        VirtualFreeEx(hproc, rem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    FlushInstructionCache(hproc, stub, n);
+
+    /* Rip главного потока → стаб (контекст: точка старта потока)      */
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    if (!GetThreadContext(hthread, &ctx)) {
+        VirtualFreeEx(hproc, stub, 0, MEM_RELEASE);
+        VirtualFreeEx(hproc, rem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    ctx.Rip = (DWORD64)(uintptr_t)stub;
+    if (!SetThreadContext(hthread, &ctx)) {
+        VirtualFreeEx(hproc, stub, 0, MEM_RELEASE);
+        VirtualFreeEx(hproc, rem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    return TRUE;   /* resume — снаружи (main) */
+}
 int main(int argc, char **argv)
 {
     char drrun[MAX_PATH * 2], client[MAX_PATH * 2], dir[MAX_PATH];
@@ -344,8 +445,23 @@ int main(int argc, char **argv)
             dbg[sizeof(dbg) - 1] = 0;
             fail(dbg);
         }
-        if (!pass_tnp_inject(pi2.hProcess, tnpdll))
-            fail("инжект pass_tnp.dll не удался");
+        /* B-2059: инжект по умолчанию — БЕЗ CreateRemoteThread (main-поток
+         * сам грузит DLL через entry-stub; process-init/TLS-callbacks
+         * остаются на первом потоке — mimalloc once не крадётся).
+         * PASS_TNP_INJECT_REMOTE=1 — старый remote-thread путь.          */
+        {
+            char im[8];
+            int remote = (GetEnvironmentVariableA("PASS_TNP_INJECT_REMOTE",
+                                                  im, sizeof(im)) > 0);
+            if (remote) {
+                if (!pass_tnp_inject(pi2.hProcess, tnpdll))
+                    fail("инжект pass_tnp.dll не удался (remote)");
+            } else {
+                if (!pass_tnp_inject_mainthread(pi2.hProcess, pi2.hThread,
+                                                tnpdll))
+                    fail("инжект pass_tnp.dll не удался (mainthread)");
+            }
+        }
         ResumeThread(pi2.hThread);
         CloseHandle(pi2.hThread);
         WaitForSingleObject(pi2.hProcess, INFINITE);
