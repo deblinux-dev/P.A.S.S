@@ -1854,3 +1854,44 @@ opencode на ЭТОЙ машине не может работать ни нат
 ни под TNP (OOM из-за 0.5 ГБ) — нужна машина с достаточной памятью.
 TNP-инфраструктура (инжект + детект + ловушки + pagemap) для
 opencode работает корректно — ограничение исключительно средовое.
+
+## B-2063 (2026-12-11): opencode TNP-дедлок — дамп + трассировка, DR-оракул зелёный
+
+Симптом: `pass.exe -mode tnp -- opencode.exe --version` — детерминированный вис
+(CPU заморожен на ~2.1-2.2с, 0 диска/сети, 5 потоков). ПАМЯТЬ НИ ПРИ ЧЁМ
+(pagefile покрыл бы OOM; это блокировка, не аллокатор).
+
+### Эксперименты (5 итераций)
+1. MIMALLOC_VERBOSE=2 возмущает: вис РАНЬШЕ (186 ловушек, PAGEMAP не дошёл,
+   verbose-вывод mimalloc дедлочит stdout-лок). Не использовать для диагностики.
+2. Чистый прогон: PAGEMAP применён (global=+69a06c0), 1198 TZCNT-ловушек,
+   горячая точка opencode.exe+0x4a7658 (два потока: ra с JIT-хипа и со стека),
+   лог обрывается сразу после успешной эмуляции ловушки.
+3. Дамп потоков PowerShell (OpenThread+GetThreadContext): 5 потоков,
+   2x EventPairLow, 1x ExecutionDelay, 2x Unknown; CPU заморожен.
+4. HANGW-снимок (PASS_TNP_HANGSEC=8, воспроизводится байт-в-байт в 2 прогонах):
+   - tid=main: wait rax=0x1d0 через loader-цепочку ntdll+64021 ->
+     KERNELBASE+6cf80/6cfa9 -> opencode+30b4e2 (r8=0x20, похоже LoadLibraryEx);
+   - tid X и Y: оба ждут НА ОДНОМ общем объекте (rsi=...0dcd0 идентичен,
+     [rsi+410]/[rsi+418] совпадают) — общий Zig-futex/мьютекс, будильщика нет;
+   - tid Z: стоит на входе в SRW opencode+0x6AB15F0 (wait-block на своем стеке),
+     стек opencode+4f36 <-> opencode+6b5a888 рекурсия, +7f16, +95a43.
+5. DR-оракул: `drrun -c pass_client.dll -- opencode.exe --version` = EXIT 0
+   (~30-45с, CPU до 12.7с). TNP-специфичный дедлок подтверждён.
+
+### Закрытые векторы
+- Child-созависимость: НЕТ — SPAWN не вызван, вис ДО CreateProcess (1 процесс).
+- PAGEMAP: подмена жива на момент зависа (WATCH rva=0x69a06c0 -> валидный ptr).
+- Среда/память: DR проходит на той же машине с той же консолью.
+- MIMALLOC_VERBOSE как инструмент: возмущает hang, только как отрицательный тест.
+
+### Артефакты
+- diagnostics/opencode_tnp_hang.dmp (424МБ, MiniDumpWithFullMemory, вис pid);
+- diagnostics/opencode_tnp_trace.log (PASS_TNP_CPUID_TRACE=1 + HANGSEC=8 +
+  WATCH_RVA=69a06c0,69a0860; 23442 строк; [CPUIDX] 13 записей seq 0-12).
+
+### Рабочая гипотеза (для второй ИИ / анализа дампа)
+Поток замер с удержанием SRW opencode+0x6AB15F0 сразу после выхода из VEH
+(или владелец SRW завершился не отпустив) -> два потока легли на общий futex,
+main встал в loader-цепочке. Проверить в dump: OwningThread SRW 0x6AB15F0,
+TID 1784/3340 futex-объект, frame opencode+6b5a888 (рекурсия), chains.
