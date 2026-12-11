@@ -981,6 +981,13 @@ static int tnp_read_qword(uintptr_t a, uint64_t *out, uintptr_t *cached)
     __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
+/* B-2065 UNSTICK state: futex-wait words captured by tnp_dump_thread */
+static uint64_t tnp_fx_words[8];
+static int tnp_fx_n = 0;
+static DWORD tnp_srw_waiter_tid = 0;
+static int tnp_unstick_fired = 0;
+static int tnp_realert_left = 0;
+
 static void tnp_dump_thread(DWORD tid, HANDLE th)
 {
     CONTEXT c;
@@ -1001,6 +1008,28 @@ static void tnp_dump_thread(DWORD tid, HANDLE th)
                       (unsigned long long)c.Rcx,
                       (unsigned long long)c.Rdx,
                       (void *)(uintptr_t)c.Rsp);
+    /* B-2065: capture futex-wait addresses (NtWaitForAlertByThreadId on a
+     * heap word: rax==0x1d0 and RCX outside module images) for the UNSTICK
+     * dead-owner breaker (reset stuck Zig-futex words).                       */
+    if (pcmod != NULL && strcmp(pcmod, "ntdll.dll") == 0 && pcoff == 0xa0764 &&
+        c.Rax == 0x1d0) {
+        int in_img = 0;
+        for (int mi = 0; mi < tnp_nmods; mi++)
+            if (c.Rcx >= tnp_mods[mi].lo && c.Rcx < tnp_mods[mi].hi) { in_img = 1; break; }
+        if (!in_img && tnp_fx_n < 8) {
+            int dup = 0;
+            for (int fi = 0; fi < tnp_fx_n; fi++)
+                if (tnp_fx_words[fi] == c.Rcx) { dup = 1; break; }
+            if (!dup) tnp_fx_words[tnp_fx_n++] = c.Rcx;
+        }
+        /* B-2065 v5: capture the SRW waiter (rcx == arena SRW) */
+        if (in_img && tnp_nmods > 0 &&
+            c.Rcx == (uint64_t)(tnp_mods[0].lo + 0x6AB15F0)) {
+            tnp_srw_waiter_tid = tid;
+            tnp_hangwatch_log("[UNSTICK] SRW waiter captured tid=%lu rcx=%I64x\n", (unsigned long)tid, (unsigned long long)c.Rcx);
+        }
+            tnp_hangwatch_log("[UNSTICK] SRW waiter captured tid=%lu rcx=%I64x\n", (unsigned long)tid, (unsigned long long)c.Rcx);
+    }
     /* Р РЋРІР‚С›Р РЋР Р‰Р РЋР вЂ№Р В РЎвЂќР РЋР С“/Р В Р’В»Р В РЎвЂўР В РЎвЂќ-Р В Р’В°Р РЋР вЂљР В РЎвЂ“Р РЋРЎвЂњР В РЎВР В Р’ВµР В Р вЂ¦Р РЋРІР‚С™Р РЋРІР‚в„–: WaitOnAddress(RCX=addr,RDX=&cmp,R8=size,R9=to),
        SRW(RCX=PSRWLOCK): Р В РўвЂР В Р’В°Р В РЎВР В РЎвЂ” Р В РЎвЂ”Р В Р’В°Р В РЎВР РЋР РЏР РЋРІР‚С™Р В РЎвЂ Р В РЎвЂ”Р В РЎвЂў RCX Р В РЎвЂ RDX (Р В Р’В·Р В Р вЂ¦Р В Р’В°Р РЋРІР‚РЋР В Р’ВµР В Р вЂ¦Р В РЎвЂР В Р’Вµ Р РЋР С“Р В Р’В»Р В РЎвЂўР В Р вЂ Р В Р’В° Р В Р’В»Р В РЎвЂўР В РЎвЂќР В Р’В°) */
     tnp_hw_busy = 1;
@@ -1124,6 +1153,111 @@ static void tnp_dump_thread(DWORD tid, HANDLE th)
     }
 }
 
+/* B-2065: thread lifecycle inventory — new/gone tids + start address each tick.
+ * Purpose: identify a thread that EXITS while holding the Zig-futex/mutex lock
+ * (B-2064 correction: dump-run "sleeper" was the hangwatch thread itself;
+ * the real lock owner may no longer exist, so track lifecycle live). */
+typedef struct { DWORD tid; uintptr_t start; } tnp_thrinfo_t;
+static tnp_thrinfo_t tnp_thr_prev[64];
+static int tnp_thr_prev_n = 0;
+
+static uintptr_t tnp_thread_start(DWORD tid)
+{
+    typedef LONG (WINAPI *NtQIT_t)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static NtQIT_t pNtQIT = NULL;
+    if (!pNtQIT) {
+        HMODULE h = GetModuleHandleA("ntdll.dll");
+        if (h) pNtQIT = (NtQIT_t)(void *)GetProcAddress(h, "NtQueryInformationThread");
+        if (!pNtQIT) return 0;
+    }
+    HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, tid);
+    if (!h) return 0;
+    uintptr_t start = 0;
+    pNtQIT(h, 9 /* ThreadBaseStartAddress */, &start, sizeof(start), NULL);
+    CloseHandle(h);
+    return start;
+}
+
+static void tnp_thread_inventory(void)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    tnp_thrinfo_t cur[64];
+    int n = 0;
+    DWORD pid = GetCurrentProcessId();
+    THREADENTRY32 te; te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != pid) continue;
+            if (n >= 64) break;
+            cur[n].tid = te.th32ThreadID;
+            cur[n].start = tnp_thread_start(te.th32ThreadID);
+            n++;
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    for (int i = 0; i < n; i++) {
+        int found = 0;
+        for (int j = 0; j < tnp_thr_prev_n; j++)
+            if (tnp_thr_prev[j].tid == cur[i].tid) { found = 1; break; }
+        if (!found) {
+            DWORD o = 0;
+            const char *m = tnp_mod_of(cur[i].start, &o);
+            tnp_hangwatch_log("[THR] new tid=%lu start=%s+0x%lx\r\n",
+                              (unsigned long)cur[i].tid, m, (unsigned long)o);
+        }
+    }
+    for (int j = 0; j < tnp_thr_prev_n; j++) {
+        int found = 0;
+        for (int i = 0; i < n; i++)
+            if (cur[i].tid == tnp_thr_prev[j].tid) { found = 1; break; }
+        if (!found) {
+            DWORD o = 0;
+            const char *m = tnp_mod_of(tnp_thr_prev[j].start, &o);
+            tnp_hangwatch_log("[THR] GONE tid=%lu start=%s+0x%lx\r\n",
+                              (unsigned long)tnp_thr_prev[j].tid, m, (unsigned long)o);
+        }
+    }
+    memcpy(tnp_thr_prev, cur, sizeof(cur));
+    tnp_thr_prev_n = n;
+}
+/* B-2065: alert every thread of the process (Zig futex waiters re-check) */
+typedef LONG (WINAPI *NtABT_t)(HANDLE);
+static void tnp_alert_all(void)
+{
+    static NtABT_t pAlert = NULL;
+    if (!pAlert) {
+        HMODULE h = GetModuleHandleA("ntdll.dll");
+        if (h) pAlert = (NtABT_t)(void *)GetProcAddress(h, "NtAlertThreadByThreadId");
+        if (!pAlert) return;
+    }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    DWORD me = GetCurrentThreadId();
+    DWORD pid = GetCurrentProcessId();
+    int na = 0;
+    THREADENTRY32 te;
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != pid) continue;
+            if (te.th32ThreadID == me) continue;
+            LONG ast = pAlert((HANDLE)(uintptr_t)te.th32ThreadID);
+            na++;
+            if (na <= 8) {
+                DWORD o3 = 0;
+                const char *m3 = tnp_mod_of(0, &o3);
+                (void)m3;
+                tnp_hangwatch_log("[UNSTICK] alert tid=%lu st=0x%lx\r\n",
+                                  (unsigned long)te.th32ThreadID,
+                                  (unsigned long)ast);
+            }
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    tnp_hangwatch_log("[UNSTICK] re-alert %d threads\r\n", na);
+}
+
 static DWORD WINAPI tnp_hangwatch(LPVOID arg)
 {
     (void)arg;
@@ -1131,6 +1265,7 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
     char buf[16];
     if (GetEnvironmentVariableA("PASS_TNP_HANGSEC", buf, sizeof(buf)) > 0)
         hangsec = (DWORD)atoi(buf);
+    tnp_build_module_table(); /* B-2065: module table for early lock-watch */
     if (hangsec == 0) return 0;              /* Р В Р вЂ Р РЋРІР‚в„–Р В РЎвЂќР В Р’В»Р РЋР вЂ№Р РЋРІР‚РЋР В Р’ВµР В Р вЂ¦ */
     int dumped_this_silence = 0; uint64_t last_dump_tick = 0; /* B-2063: re-dump every 10s of silence (threads accumulate) */
     uint64_t prev_tick = tnp_last_trap_tick();
@@ -1139,7 +1274,42 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
                                      * Р В РЎвЂ”Р В Р’ВµР РЋР вЂљР В Р’ВµР В РЎвЂќР РЋР вЂљР РЋРІР‚в„–Р В Р вЂ Р В Р’В°Р РЋР вЂ№Р РЋРІР‚В°Р В РЎвЂР РЋРІР‚В¦Р РЋР С“Р РЋР РЏ Р В РЎвЂўР В РЎвЂќР В РЎвЂўР В Р вЂ¦ Р В РўвЂР В Р’В°Р В Р вЂ Р В Р’В°Р В Р’В»Р В Р’В° Р вЂ™Р’В«Р РЋР С“Р В Р’В±Р РЋР вЂљР В РЎвЂўР РЋР С“Р РЋРІР‚в„–
                                      * seqР вЂ™Р’В» Р В Р вЂ  Р В Р’В»Р В РЎвЂўР В РЎвЂ“Р В Р’Вµ Р В РЎВР В Р’ВµР В Р’В¶Р В РўвЂР РЋРЎвЂњ Р РЋРІР‚С™Р В РЎвЂР В РЎвЂќР В Р’В°Р В РЎВР В РЎвЂ)         */
     for (;;) {
-        Sleep(1000);
+        /* B-2065: high-frequency lock-word history (PASS_TNP_LOCKWATCH_RVA),
+         * first ~15s every 10ms, log on change — correlates SRW acquisitions
+         * with trap activity to identify who holds the mimalloc arena lock. */
+        static int lw_fast = -1;
+        static char lw_env[64];
+        if (lw_fast < 0) {
+            lw_fast = (GetEnvironmentVariableA("PASS_TNP_LOCKWATCH_RVA", lw_env, sizeof(lw_env)) > 0) ? 1 : 0;
+        }
+        if (lw_fast && tnp_nmods > 0) {
+            static int lw_ticks = 0;
+            static unsigned long lw_rva = 0;
+            if (!lw_rva) lw_rva = strtoul(lw_env, NULL, 16);
+            lw_ticks++;
+            if (lw_ticks > 15) { lw_fast = 0; continue; }  /* back to 1s mode */
+            for (int i = 0; i < 100; i++) {   /* 100 x 10ms per outer tick */
+                Sleep(10);
+                uint64_t wv = 0;
+                uintptr_t wpg = 0;
+                static uint64_t lw_prev = (uint64_t)-1;
+                if (tnp_read_qword(tnp_mods[0].lo + lw_rva, &wv, &wpg) && wv != lw_prev) {
+                    tnp_hangwatch_log("[LOCKHIST] tick=%lu trap_tick=%lu word=0x%I64x\r\n",
+                                      (unsigned long)GetTickCount(),
+                                      (unsigned long)tnp_last_trap_tick(),
+                                      (unsigned long long)wv);
+                    lw_prev = wv;
+                }
+            }
+        }
+        else {
+            Sleep(1000);
+        }
+        tnp_thread_inventory(); /* B-2065: thread lifecycle every tick */
+        if (getenv("PASS_TNP_UNSTICK") != NULL && tnp_unstick_fired && tnp_realert_left > 0) {
+            tnp_realert_left--;
+            tnp_alert_all(); /* catch orphaned SRW waiters (race with reset) */
+        }
         /* B-2055/B-2057: Р В Р вЂ Р РЋРІР‚в„–Р В РЎвЂ“Р РЋР вЂљР РЋРЎвЂњР В Р’В·Р В РЎвЂќР В Р’В° Р РЋР С“Р В Р’В»Р В Р’ВµР В РўвЂР В Р’В° CPUID/xgetbv Р В РЎвЂ”Р В РЎвЂў Р РЋРІР‚С™Р В РЎвЂР В РЎвЂќР РЋРЎвЂњ Р Р†Р вЂљРІР‚Сњ
          * Р В Р’В±Р В Р’ВµР В Р’В·Р РЋРЎвЂњР РЋР С“Р В Р’В»Р В РЎвЂўР В Р вЂ Р В Р вЂ¦Р В Р’В°Р РЋР РЏ (Р В Р вЂ¦Р В Р’Вµ Р РЋРІР‚С™Р В РЎвЂўР В Р’В»Р РЋР Р‰Р В РЎвЂќР В РЎвЂў Р В Р вЂ  Р РЋРІР‚С™Р В РЎвЂР РЋРІвЂљВ¬Р В РЎвЂР В Р вЂ¦Р В Р’Вµ: Р РЋР С“Р В РЎвЂ”Р В РЎвЂР В Р вЂ¦-Р РЋР РЉР В РЎвЂќР РЋР С“Р В РЎвЂ”Р В Р’ВµР РЋР вЂљР В РЎвЂР В РЎВР В Р’ВµР В Р вЂ¦Р РЋРІР‚С™Р РЋРІР‚в„– Р В РўвЂР В РЎвЂўР В Р’В»Р В Р’В¶Р В Р вЂ¦Р РЋРІР‚в„–
          * Р В РўвЂР В Р’В°Р В РЎВР В РЎвЂ”Р В РЎвЂР РЋРІР‚С™Р РЋР Р‰Р РЋР С“Р РЋР РЏ). Р В РІР‚вЂќР В Р’В°Р В РЎвЂ”Р В РЎвЂР РЋР С“Р РЋР Р‰ {leaf, sub, tid, pad} (B-2057: TID
@@ -1231,6 +1401,120 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
             } while (Thread32Next(snap, &te));
         }
         CloseHandle(snap);
+        /* B-2065 UNSTICK: dead-owner deadlock breaker.
+         * Signature (opencode/bun 1.3.11): Zig-global SRW opencode+0x6AB15F0
+         * frozen bit0=1 across >=3 silence dumps (~30s, no traps) -> owner
+         * gone; force-release the word and alert every parked thread.
+         * Zig futex waiters re-check state after an alert, so spurious
+         * alerts are safe. Disable: PASS_TNP_NO_UNSTICK=1.                  */
+        if (tnp_nmods > 0 && getenv("PASS_TNP_UNSTICK") != NULL) { /* B-2065: opt-in only, does not fix the root deadlock */
+            static uint64_t uw = 0;
+            static int same = 0;
+            uintptr_t base = tnp_mods[0].lo;
+            uint64_t w = 0;
+            uintptr_t pg = 0;
+            if (tnp_read_qword(base + 0x6AB15F0, &w, &pg)) {
+                if ((w & 1) && w == uw) same++; else { same = 0; uw = w; }
+                if (w & 1)
+                    tnp_hangwatch_log("[LOCKW] word=0x%I64x same=%d\r\n", w, same);
+                if ((w & 1) && same >= 3) {
+                    /* mimalloc/arena lock struct (opencode 1.3.11):
+                     * +0x6AB15E0 state(1), +0x6AB15E8 owner=TEB, +0x6AB15F0 SRW.
+                     * Main-thread lock-then-wait: owner TEB belongs to a live
+                     * thread (gated) -> reset state/owner/SRW + futex words. */
+                    uint64_t owner_teb = 0;
+                    uintptr_t pg2 = 0;
+                    int owner_live = 0;
+                    if (tnp_read_qword(base + 0x6AB15E8, &owner_teb, &pg2) &&
+                        owner_teb > 0x10000 && (owner_teb & 0xFFF) == 0) {
+                        uint64_t tidq = 0;
+                        if (tnp_read_qword(owner_teb + 0x48, &tidq, &pg2)) {
+                            DWORD otid = (DWORD)(tidq & 0xFFFFFFFF);
+                            HANDLE snap3 = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                            if (snap3 != INVALID_HANDLE_VALUE) {
+                                THREADENTRY32 te3;
+                                te3.dwSize = sizeof(te3);
+                                if (Thread32First(snap3, &te3)) {
+                                    do {
+                                        if (te3.th32OwnerProcessID == pid &&
+                                            te3.th32ThreadID == otid) { owner_live = 1; break; }
+                                    } while (Thread32Next(snap3, &te3));
+                                }
+                                CloseHandle(snap3);
+                            }
+                        }
+                    }
+                    if (owner_live) {
+                        /* B-2065 v5: TRANSFER OWNERSHIP to the SRW waiter.
+                         * The waiter's acquire retry sees owner==self and
+                         * takes the recursive path (no SRW ops), completes
+                         * its mimalloc thread-init, and its release path
+                         * clears the lock for everyone. */
+                        uintptr_t wteb = 0;
+                        if (tnp_srw_waiter_tid != 0) {
+                            typedef LONG (WINAPI *NtQIT2_t)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+                            static NtQIT2_t pQIT = NULL;
+                            if (!pQIT) {
+                                HMODULE h = GetModuleHandleA("ntdll.dll");
+                                if (h) pQIT = (NtQIT2_t)(void *)GetProcAddress(h, "NtQueryInformationThread");
+                            }
+                            HANDLE wh = (tnp_srw_waiter_tid != 0) ?
+                                OpenThread(THREAD_QUERY_INFORMATION, FALSE, tnp_srw_waiter_tid) : NULL;
+                            if (wh != NULL && pQIT != NULL) {
+                                struct { LONG ExitStatus; PVOID TebBase; PVOID CidProc; PVOID CidThread; ULONG Affinity; ULONG Prio; ULONG BasePrio; } tbi;
+                                memset(&tbi, 0, sizeof(tbi));
+                                LONG qst = pQIT(wh, 0 /* ThreadBasicInformation */, &tbi, sizeof(tbi), NULL);
+                                wteb = (uintptr_t)tbi.TebBase;
+                                tnp_hangwatch_log("[UNSTICK] waiter tid=%lu QIT st=0x%lx teb=0x%I64x\n", (unsigned long)tnp_srw_waiter_tid, (unsigned long)qst, (unsigned long long)wteb);
+                            }
+                            if (wh != NULL) CloseHandle(wh);
+                        }
+                        if (wteb != 0 && (wteb & 0xFFF) == 0) {
+                            __try {
+                                *(volatile uint64_t *)(base + 0x6AB15E0) = 0;
+                                *(volatile uint64_t *)(base + 0x6AB15E8) = (uint64_t)wteb;
+                                *(volatile uint64_t *)(base + 0x6AB15F0) = 0;
+                            }
+                            __except (EXCEPTION_EXECUTE_HANDLER) { }
+                            tnp_hangwatch_log("[UNSTICK] arena lock ownership -> waiter tid=%lu (TEB 0x%I64x)\r\n",
+                                              (unsigned long)tnp_srw_waiter_tid,
+                                              (unsigned long long)wteb);
+                        }
+                        else {
+                            __try {
+                                *(volatile uint64_t *)(base + 0x6AB15E0) = 0;
+                                *(volatile uint64_t *)(base + 0x6AB15E8) = 0;
+                                *(volatile uint64_t *)(base + 0x6AB15F0) = 0;
+                            }
+                            __except (EXCEPTION_EXECUTE_HANDLER) { }
+                            tnp_hangwatch_log("[UNSTICK] arena lock state/owner/SRW reset (no waiter TEB)\r\n");
+                        }
+                    }
+                    __try { *(volatile uint64_t *)(base + 0x6AB15F0) = 0; }
+                    __except (EXCEPTION_EXECUTE_HANDLER) { }
+                    /* also reset stuck Zig-futex mutex words captured from
+                     * alert-waiting threads (dead owner left them locked)   */
+                    for (int fi = 0; fi < tnp_fx_n; fi++) {
+                        uint64_t fw = 0;
+                        uintptr_t fpg = 0;
+                        if (tnp_read_qword((uintptr_t)tnp_fx_words[fi], &fw, &fpg) &&
+                            (fw == 1 || fw == 2)) {
+                            __try { *(volatile uint64_t *)tnp_fx_words[fi] = 0; }
+                            __except (EXCEPTION_EXECUTE_HANDLER) { }
+                            tnp_hangwatch_log("[UNSTICK] futex 0x%I64x (was %I64u) -> 0\r\n",
+                                              (unsigned long long)tnp_fx_words[fi],
+                                              (unsigned long long)fw);
+                        }
+                    }
+                    tnp_alert_all();
+                    tnp_hangwatch_log("[UNSTICK] word 0x%I64x frozen -> released 0\r\n", uw);
+                    tnp_unstick_fired = 1;
+                    tnp_realert_left = 45;
+                    same = 0;
+                    uw = 0;
+                }
+            }
+        }
         /* Р РЋР С“Р РЋРІР‚С™Р В РЎвЂўР РЋР вЂљР В РЎвЂўР В Р’В¶ Р В РўвЂР В Р’В°Р В РЎВР В РЎвЂ”Р В РЎвЂР РЋРІР‚С™ Р В РЎвЂќР В Р’В°Р В Р’В¶Р В РўвЂР РЋРІР‚в„–Р В РІвЂћвЂ“ Р РЋРІР‚С™Р В Р’В°Р В РЎвЂќР РЋРІР‚С™ Р РЋРІР‚С™Р В РЎвЂР РЋРІвЂљВ¬Р В РЎвЂР В Р вЂ¦Р РЋРІР‚в„– Р Р†Р вЂљРІР‚Сњ Р В Р’В»Р В РЎвЂўР В РЎвЂ“ Р РЋР вЂљР В Р’В°Р РЋР С“Р РЋРІР‚С™Р РЋРІР‚ВР РЋРІР‚С™, Р В Р вЂ¦Р В РЎвЂў hang-Р В РЎвЂ”Р В Р’ВµР РЋР вЂљР В РЎвЂР В РЎвЂўР В РўвЂ
          * Р В РЎвЂўР В РЎвЂ“Р РЋР вЂљР В Р’В°Р В Р вЂ¦Р В РЎвЂР РЋРІР‚РЋР В Р’ВµР В Р вЂ¦ Р В Р’В¶Р В РЎвЂР В Р’В·Р В Р вЂ¦Р РЋР Р‰Р РЋР вЂ№ Р В РЎвЂ”Р РЋР вЂљР В РЎвЂўР РЋРІР‚В Р В Р’ВµР РЋР С“Р РЋР С“Р В Р’В°; Р В РўвЂР В Р’В°Р В Р’В»Р РЋР Р‰Р РЋРІвЂљВ¬Р В Р’Вµ Р РЋР вЂљР В Р’ВµР РЋРІвЂљВ¬Р В Р’В°Р В Р’ВµР РЋРІР‚С™ Р В РЎвЂўР В РЎвЂ”Р В Р’ВµР РЋР вЂљР В Р’В°Р РЋРІР‚С™Р В РЎвЂўР РЋР вЂљ            */
     }
@@ -1523,4 +1807,10 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
     }
     return TRUE;
 }
+
+
+
+
+
+
 

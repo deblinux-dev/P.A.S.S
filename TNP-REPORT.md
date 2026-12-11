@@ -1940,3 +1940,65 @@ python-парсером MINIDUMP (Memory64List + ThreadList + контексты
   Векторы: VEH-возмущение в init-пути нового треда (TLS-callback/mimalloc
   oc+0x5850), либо некорректная эмуляция TZCNT/POPCNT в пути разлочки.
 - MIMALLOC_VERBOSE=2 возмущает hang (B-2063) — не использовать.
+
+## B-2065 (2026-12-12): КОРЕНЬ дедлока найден и доказан — mimalloc once-SRW
+удерживается main'ом ВНУТРИ mi_process_init, который зовёт CreateThread и ждёт
+новый тред; TLS-init нового треда рекурсивно входит в mimalloc и блокируется
+на том же SRW. Исправление на стороне TNP невозможно без правки bun-кода.
+
+### Исправление/дополнение B-2064
+- tid=1992 в дампе B-2063 был ПОТОКОМ HANGWATCH (он сам себя не дампит;
+  «спилы SRW» на его стеке = копия CONTEXT SRW-ожидающего, который hangwatch
+  читает через tnp_read_qword, + rcx-аргументы этих вызовов). Вывод B-2064
+  «никто не умер, спящий держит SRW» — ОШИБОЧЕН. Реальная картина: все
+  реальные треды ждут, владелец лока — сам main.
+
+### Доказательная цепочка (инструментация в pass_tnp.c, коммиты этого раздела)
+1. Инвентаризация тредов каждый тик ([THR] new/GONE): состав стабилен
+   {main, 2x TppWorkerThread, SRW-waiter(opencode+0x51CCE030), hangwatch};
+   НИКТО не выходит и не появляется после заморозки.
+2. HANGW расширен: rcx/rdx для всех тредов; классы ожиданий:
+   - main: NtWaitForAlertByThreadId(rcx=heap-слово=1) — проверено: это вызов
+     KERNEL32!CreateThread (IAT 0x68FFCB0, opencode+0x51CDF62) — main стоит
+     ВНУТРИ CreateThread, ожидая старт-событие нового треда;
+   - 2x TppWorkerThread: бесконечное ожидание event-хэндла (rcx=0x64/0x70);
+   - SRW-waiter: NtWaitForAlertByThreadId(rcx=0x6AB15F0) — SRW.
+3. LOCKHIST (слово SRW каждые 10мс, лог изменений): word=0x1 (захвачен
+   эксклюзивно, без ожидателей) на 32мс ПОСЛЕ первых ловушек/ PAGEMAP;
+   НИ ОДНОГО освобождения; через ~170мс waiter встаёт в chain — и всё.
+4. Владелец: owner-полое лока (opencode+0x6AB15E8) = TEB треда MAIN
+   (TEB+0x48=tid сверен со списком тредов).
+5. Дизассемблирование (capstone, opencode.exe):
+   - функция-once-guard 0x4E76..0x4F71: AcquireSRWLockExclusive(&SRW@0x6AB15F0)
+     → lock cmpxchg [0x6AB15E8], TEB → **call 0x1320 = mi_process_init**
+     (маркер B-2055) → [0x6AB15E8]=1 (done) → ReleaseSRWLockExclusive;
+   - В СТЕКЕ MAIN найден живой кадр base+0x4F36 (возврат из acquire) —
+     main находится МЕЖДУ acquire и release, т.е. ВНУТРИ call 0x1320.
+6. ИТОГ: mi_process_init (bun-кастомизированный) ДЕРЖИТ once-SRW и вызывает
+   CreateThread+ожидание; новый тред в LdrpInitializeThread → TLS-callback
+   mimalloc thread-attach (oc+0x5850) → аллокатор → тот же once-SRW →
+   самоблокировка инициализации. Под DR этот путь не блокируется.
+
+### Почему не сработали обходные фиксы (UNSTICK v1..v5, opt-in PASS_TNP_UNSTICK=1)
+- сброс слова SRW в 0 + NtAlertThreadByThreadId всем: алерты доставляются
+  (st=0), но SRW-протокол ntdll не даёт «грант» снаружи — waiter
+  просыпается и снова паркуется (реверифицировано: состояние тредов
+  байт-в-байт то же после 45 повторных алертов);
+- передача владения (owner=TEB ожидателя): waiter не выходит из
+  ntdll-парковки до ntdll-гранта — мимо;
+- futex-слово main → 0: main перезахватывает и снова ждёт (структурный цикл).
+
+### Следующие шаги (для второй ИИ, нужен исходник bun 1.3.11/mimalloc 3.5.3)
+- понять, КАКОЙ путь внутри mi_process_init (0x1320) спавнит тред и ждёт его
+  (frames main: +51CDF62=CreateThread ← +30B4E2 ← +30B0E2 ← +C92A3 ...);
+- гипотеза о триггере TNP: медленный init (1199 эмуляций) и/или CPU-детект
+  mimalloc (Atom-чёрный список, bun 1.4.5: 0x51DADE0) под CPUID-спуфом;
+- кандидаты-фиксы: правка bun-инициализации (не спавнить/не ждать в once),
+  либо TNP-патч точки CreateThread внутри once-области.
+
+### Инструментация (в коде, дигностика только по env/логу)
+- [THR] инвентаризация тредов каждый тик hangwatch;
+- [LOCKHIST] высокочастотная история слова лока (PASS_TNP_LOCKWATCH_RVA);
+- HANGW: rcx/rdx всех тредов, re-dump каждые 10с тишины;
+- захват futex-слов и SRW-waiter (для UNSTICK, opt-in);
+- re-dump/UNSTICK не влияют на production (молчаливость сохранена).
