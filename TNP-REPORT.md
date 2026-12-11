@@ -1895,3 +1895,48 @@ opencode работает корректно — ограничение искл
 (или владелец SRW завершился не отпустив) -> два потока легли на общий futex,
 main встал в loader-цепочке. Проверить в dump: OwningThread SRW 0x6AB15F0,
 TID 1784/3340 futex-объект, frame opencode+6b5a888 (рекурсия), chains.
+
+## B-2064 (2026-12-12): Анализ дампа B-2063 — владелец SRW найден: tid=1992 спит
+навсегда с удержанием SRW (никто не умер)
+
+### Метод
+cdb на машине нет; дамп 424МБ (MiniDumpWithFullMemory) разобран собственным
+python-парсером MINIDUMP (Memory64List + ThreadList + контексты + полный скан).
+Параллельно: живое воспроизведение с расширенным HANGW (rcx/rdx для всех
+потоков, re-dump каждые 10с тишины) — изменения в pass_tnp.c.
+
+### Фактура
+- Дамп: 5 тредов. Контексты (RAX = номер syscall):
+  * tid=5836 (main): RAX=0x1D0 NtWaitForAlertByThreadId, RCX=0x...7568
+    (futex-слово=1, ожидание будильщика, бесконечно);
+  * tid=1784, tid=3340: RAX=0x1D3, RCX=0x70, timeout=0 (INFINITE) —
+    ожидание одного и того же хэндла 0x70; общий объект пула на rsi=...0DCD0
+    = {5, 2, 5 указателей, 0x70, 0x6C};
+  * tid=11796: RAX=0x1D0, RCX=opencode+0x6AB15F0 (SRW, ожидание);
+  * tid=1992: RAX=0x34 NtDelayExecution (Alertable=0) — ВЕЧНЫЙ сон.
+- SRW opencode+0x6AB15F0: слово стабильно 0x...FF693 (bit0=1, эксклюзивно
+  удерживается, chain = 1 wait-block на стеке tid=11796) — ЗАМРОЖЕНО 70+с.
+  Windows SRW владельца не хранит.
+- ПОЛНЫЙ скан дампа на значение адреса SRW: ровно 2 попадания —
+  0x1D631FE2D0 и 0x1D631FE2F8, область СТЕКА tid=1992 (ниже его rsp,
+  отработанные кадры). Ни у одного другого треда адреса SRW на стеке нет.
+  Рядом: спил oc+0x6AB1000 (база Zig-глобала Futex; SRW внутри +0x5F0) и
+  ntdll+0xA0764 (возврат NtWaitForAlertByThreadId).
+- ВЕРДИКТ: никто не умер. tid=1992 захватил SRW (двойной спил rcx от
+  AcquireSRWLockExclusive), потом ушёл в NtDelayExecution(Alertable=0,
+  infinite) и не просыпается. Каскад: реестр Zig-Futex заблокирован →
+  park/unpark невозможен → main ждёт futex=1, воркеры ждут event 0x70,
+  последующие треды копятся на SRW/0x70. Потоки копятся (4→8→9→12 по
+  прогонам), CPU заморожен.
+- Stale-кадры tid=1992 (до сна): oc+0x427AFF2, oc+0x6F551F8 (код opencode),
+  ntdll loader/delay-фреймы; в ТЕКУЩЕЙ цепочке — возвраты в mimalloc-кластер
+  oc+0x5850 и ntdll Ldrp-фреймы (поток в фазе init/новый тред).
+
+### Рекомендации
+- Для статического анализа второй ИИ: oc+0x427AFF2, oc+0x6F551F8 (кто держит
+  Zig-лок и уходит в бесконечный Sleep), Zig-Futex global oc+0x6AB1000
+  (SRW @+0x5F0), ловушка-хотспот oc+0x4A7658.
+- Вопрос «почему TNP, а DR нет»: под DR tid-аналог не засыпает с SRW.
+  Векторы: VEH-возмущение в init-пути нового треда (TLS-callback/mimalloc
+  oc+0x5850), либо некорректная эмуляция TZCNT/POPCNT в пути разлочки.
+- MIMALLOC_VERBOSE=2 возмущает hang (B-2063) — не использовать.
