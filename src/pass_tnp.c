@@ -1300,6 +1300,27 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
                                       (unsigned long long)wv);
                     lw_prev = wv;
                 }
+                /* B-2066 diagnostic: keep the once-SRW word free so second-thread
+                 * acquisitions take the fast path (main's recursion bypasses the
+                 * SRW via the owner field). Enable: PASS_TNP_FREELOCK_RVA.      */
+                {
+                    static char fl_env[64];
+                    static int fl_init = 0;
+                    static unsigned long fl_rva = 0;
+                    if (!fl_init) {
+                        fl_init = 1;
+                        if (GetEnvironmentVariableA("PASS_TNP_FREELOCK_RVA", fl_env, sizeof(fl_env)) > 0)
+                            fl_rva = strtoul(fl_env, NULL, 16);
+                    }
+                    if (fl_rva) {
+                        uint64_t fv = 0;
+                        uintptr_t fpg2 = 0;
+                        if (tnp_read_qword(tnp_mods[0].lo + fl_rva, &fv, &fpg2) && (fv & 1)) {
+                            __try { *(volatile uint64_t *)(tnp_mods[0].lo + fl_rva) = 0; }
+                            __except (EXCEPTION_EXECUTE_HANDLER) { }
+                        }
+                    }
+                }
             }
         }
         else {

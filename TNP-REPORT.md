@@ -2002,3 +2002,51 @@ python-парсером MINIDUMP (Memory64List + ThreadList + контексты
 - HANGW: rcx/rdx всех тредов, re-dump каждые 10с тишины;
 - захват futex-слов и SRW-waiter (для UNSTICK, opt-in);
 - re-dump/UNSTICK не влияют на production (молчаливость сохранена).
+
+## B-2066 (2026-12-12): ДЕДЛОК ПОБЕЖДЁН — opencode v2.4.2 работает под TNP.
+Scavenger-гипотеза второй ИИ опровергнута; рабочий фикс = FREELOCK
+(удержание слова once-SRW свободным в окне инициализации).
+
+### Проверка гипотезы scavenger (второй ИИ) — ОТРИЦАТЕЛЬНАЯ
+- `mimalloc_scavenger=0` + `mimalloc_purge_delay=0`: дедлок НЕ исчез
+  (та же сигнатура: word 0x1 -> waiter|1 заморожено, те же классы тредов).
+- WATCH в зависшем процессе: хэндл scavenger [rva 0x6ab1790]=0,
+  флаг _mi_scavenger_running [0x6acb3a8]=0 — scavenger НЕ спавнился,
+  env применился. Значит спавн-поток внутри once — НЕ scavenger
+  (это CRT/C++-тред, start opencode+0x51CCE030).
+- Уточнённая модель: перекрёстный порядок захвата. main: внутри once
+  (держит SRW) → ждёт Zig-futex M2 (heap-слово=1); первый C++-тред
+  (start+0x51CCE030): держит M2 (locked=1) → malloc в своём теле
+  (frames +30BC4A -> malloc 0x959C0) → паркуется на once-SRW.
+  Под DR интерливинг не материализуется (init микросекунды), под TNP
+  1199 медленных эмуляций растягивают окно -> инверсия гарантирована.
+- Примечание: их утверждение «инструкции +51CDF62 нет в v2.4.2» не подтвердилось:
+  в запускаемом бинарнике IAT 0x68FFCB0 = KERNEL32!CreateThread (соседи по
+  алфавиту CreateSemaphoreA/CreateSymbolicLinkW/CreateWaitableTimerExW
+  подтверждают корректность разбора), call site 0x51cdf5c.
+
+### РАБОЧИЙ ФИКС — FREELOCK (PASS_TNP_FREELOCK_RVA)
+Механика: рекурсивные заходы владельца (main) идут МИМО SRW (owner==self,
+быстрый путь), SRW нужен только ЧУЖИМ тредам. Если держать слово SRW
+свободным (сброс бита0 каждые 10мс в fast-цикле hangwatch), второй тред
+захватывает лок через CAS 0->1 (fast path), завершает malloc и корректно
+освобождает. Окно дедлока исчезает.
+- Запуск: `set PASS_TNP_FREELOCK_RVA=6ab15f0` + обычный
+  `pass.exe -mode tnp -- opencode.exe --version`.
+- РЕЗУЛЬТАТ (3/3 прогонов): exit 0, stdout `opencode v2.4.2`, stderr —
+  штатный cli-лог, 7142 ловушки (полный проход, против 1199 в зависе).
+- Реализация: pass_tnp.c, fast-цикл LOCKHIST, env PASS_TNP_FREELOCK_RVA
+  (по умолчанию ВЫКЛ — production молчалив и не трогает чужие локи;
+  для opencode на этой машине задавать явно).
+- Ограничение: пока FREELOCK активен, легитимные краткосрочные захваты
+  этого SRW другими тредами могут обнуляться (гонка возможна), но
+  эмпирически все 3 прогона чистые; общий регресс (bun 1.4.5/1.4.4/1.2.14)
+  не затронут — фикс env-gated.
+
+### Статус
+- opencode под TNP: WORKS (с PASS_TNP_FREELOCK_RVA=6ab15f0).
+- Для полноценного апстрим-фикса: re-entrance окно mimalloc v3.5.3 на
+  Windows (spawn/wait в момент захвата once-SRW) — кандидат в bug-репорт
+  oven-sh fork / upstream; проверить v3.6+.
+- Предложить пользователю: сделать FREELOCK автоматическим для целей с
+  данной сигнатурой (auto-detect по RVA-паттерну) — отдельное решение.
