@@ -2148,3 +2148,126 @@ FREELOCK можно снять вовсе (TNP не трогаем — патч 
 - run/serve (server-mode, TLS): НЕ работает до фикса mimalloc-форка
   (либо дедлок-гонка без фикса, либо segfault с FREELOCK).
   Работа: DR-режим для server-mode (оракул зелёный).
+
+## B-2069 (2026-12-13, первый ИИ): цепочка B-2065/B-2068 ЗАКРЫТА на бинарном
+уровне — opencode-npm 1.19.6 опознан, спавн-и-handshake дизассемблирован
+(M2 = SleepConditionVariableSRW-цикл Zig-спавнера), «второй guard» = второй
+once-вход; апстрим-сверка mimalloc v3.5.3→v3.6.0→v3.7.2 выполнена (пункт 3
+хендоффа)
+
+### Бинарник и инструменты
+- opencode-npm = **1.19.6** (registry.npmjs.org, opencode-windows-x64@1.19.6,
+  213МБ). Маркеры B-2055/B-2065 совпали 1:1: TLS cb[0]=0x1000, cb[2]=0x5710,
+  cb[4]=0x5850 (mimalloc thread-attach), SRW 0x6AB15F0 (4 lea-ссылки),
+  init@0x1320 (0x1320-0x1cbe, ровно 2 call-xref: 0x12aa site A / 0x4f43
+  site B). Апрельский oc-x64-baseline — ДРУГОЙ билд (кластер не на 0x1000,
+  scavenger-строк нет), непригоден.
+- Скрипты: scripts/b2069/{marker_check,find_cluster,chain_disasm,chain2,
+  chain3,chain4,bridge}.py — pefile+capstone, .pdata-диапазоны функций,
+  xref-сканы .text.
+
+### Спавн-цепочка (RVA 1.19.6) — опознана целиком
+- **0x30b220 СПАВНЕР+HANDSHAKE**: alloc 0x188-объекта треда (@0x30b2c0 через
+  0x7660) и 0x38-КОНТРОЛЬ-БЛОКА (@0x30b3a1): {refcnt@+0, state@+4,
+  cfg@+8..0x18, link@+0x18, owner@+0x20, **SRW@+0x28, CV@+0x30**} — оба слова
+  в heap; AcquireSRWLockExclusive(ctl+0x28)@0x30b444; spawn call 0x30b5c0
+  @0x30b4af; state=1@0x30b4b8; **ЦИКЛ @0x30b4d0: SleepConditionVariableSRW(
+  CV=ctl+0x30, SRW=ctl+0x28, INFINITE) → cmp [ctl+4],2 → jne цикл**;
+  ReleaseSRWLockExclusive@0x30b4ec.
+- 0x30b5c0 spawn-helper: сборка SpawnConfig (stack size из cfg), вызов
+  wrapper 0x51cdeec @0x30b628, entry 0x30b6c0.
+- 0x51cdeec CreateThread-wrapper: IAT-вызов @0x51cdf5c, entry-тромполин
+  **0x51ce030**, param=instance (alloc 0x51cdfcc); fail-path
+  GetLastError/CloseHandle/FreeLibrary.
+- 0x51ce030 тромполин нового треда: instance→TLS [rax+0x3c0], TLS-init
+  (0x51ce098), затем тело.
+
+### M2 из B-2068 — опознан
+- M2-слово = **state [ctl+4]** (1=starting, 2=started) контроль-блока
+  спавнера; рядом SRW [ctl+0x28] и CV [ctl+0x30] — все heap-слова. UNSTICK-v6
+  (state 1→0 + alert) дал ровно один цикл: `cmp≠2` → повторная парковка —
+  бинарно объяснено (0x30b4e2-0x30b4e7), TNP-обход невозможен.
+- Инвентарь B-2065 «SRW-waiter (opencode+0x51CCE030)»: на 0x51cce030 кода
+  нет — старт заспавненного треда = **0x51CE030** (тромполин), транскрипция.
+  SRW-waiter = сам заспавненный тред (LdrpInitializeThread → TLS-cb 0x5850 →
+  первый malloc → once site B 0x4f29 → AcquireSRWLockExclusive(0x6AB15F0) →
+  парковка навсегда).
+
+### Уточнённый дедлок-цикл (обе фазы одного спавна)
+- Фаза-1 (дамп B-2065): main ВНУТРИ KERNEL32!CreateThread — ждёт старт-событие
+  нового треда (NtWaitForAlertByThreadId; CreateThread не возвращает
+  управление до завершения LdrpInitializeThread нового треда).
+- Фаза-2 (модель B-2068): CV-цикл state==2 в 0x30b220 — main в неё НЕ
+  доходит (застревает в фазе-1). Обе фазы блокирует один узел: TLS-attach
+  нового треда на once-SRW.
+- Консистентность: LOCKHIST (слово SRW захвачено и НИ РАЗУ не освобождено) +
+  owner-поле 0x6AB15E8=TEB main + E8=TEB навсегда ⇒ main не вышел из
+  mi_process_init ⇒ спавн-и-ждит происходит ВНУТРИ call 0x1320 (в поддереве
+  init), т.е. вложенная аллокация init'а уходит в Zig-слой. Кадр дампа
+  +C92A3 лежит в 0xc90e0 — Zig malloc-диспетчер (782 call-xref; через него
+  же 0x30adf0→0x30af10→0x30b220 — «первый C++-тред» = JSC/WTF-класс). КАКОЙ
+  именно вызов поддерева init@0x1320 выходит в Zig (интерпоз malloc /
+  непрямой вызов) — статический xref-обход не видит; закрывается ОДНИМ
+  breakpoint'ом на 0x30b220 + backtrace у второй ИИ.
+- ГИПОТЕЗА Почему-TNP-а-не-DR (для проверки): под DR первый mimalloc-аллок
+  процесса происходит РАНЬШЕ (DR-инжект/инструментация), once завершён до
+  входа в спавн-путь; под TNP первый аллок — сам спавн-путь (0x30b2c0),
+  init впервые выполняется ВНУТРИ него.
+
+### Исправление атрибуции «второго guard'а» (B-2068)
+- k=0x1290 = **SITE A** once-входа (TLS-cb[0] PROCESS_ATTACH: lea@0x1290
+  acquire / lea@0x12cb release), site B = 0x4f29/0x4f64. У SRW 0x6AB15F0
+  ровно 2 once-сайта, оба зовут ОДИН init@0x1320 — «сериализация
+  tld-аллокации» как отдельная роль НЕ подтверждается (tlds_lock — другой
+  SRW в runtime-памяти, rip-relative lea на него невозможен).
+- Вывод о вредности FREELOCK ПОДТВЕРЖДЁН, механика уточнена: в окне
+  незавершённого once обнуление пропускает припаркованных waiter'ов мимо
+  SRW → CAS(tid,0→me) падает (tid=mainTid) → waiter считает init
+  завершённым и работает на ПОЛУ-инициализированном процессе — CLI
+  выживает, server-mode (глубже зависимость от init-состояния) — порча →
+  segfault 2/2. Гонка load-tid→acquire между сайтами может дать и двойной
+  init. После РЕАЛЬНОГО завершения once (tid=1) энтер-фаст-патть SRW вообще
+  не трогает — обнуление после этого бессмысленно/безвредно. Отсюда же
+  «E8=TEB навсегда даже в работающем сценарии»: в CLI main навсегда
+  припаркован в фазе-1, работу продолжают треды, пропущенные FREELOCK'ом на
+  полу-инициализированном аллокаторе (это костыль, не починка).
+
+### Апстрим-сверка (пункт 3 хендоффа B-2068)
+Скачаны и сверены vanilla v3.5.3 / v3.6.0 (окт-2026) / v3.7.2 (30-ноя-2026):
+1. once-механика `_mi_atomic_once_enter/release` (util/libc.c) НЕ менялась до
+   v3.7.2 (только CAS→load/store): быстрый путь tid==1, кросс-тредовые
+   waiter'ы блокируются на SRW, same-tid рекурсия защищена. Апгрейд сам по
+   себе once-класс не чинит.
+2. **Vanilla v3.5.3 не содержит scavenger/park ВООБЩЕ** — весь слой
+   (scavenger.c: единственные в форке блок-примитивы — WaitOnAddress-фьютекс
+   mi_scav_wait@scavenger.c:263 на subproc->scavenger_wake + CreateThread
+   @scavenger.c:314; park-протокол mi_on_thread_idle_start (theap.c:373+) с
+   yield-циклом park_state==MI_PARK_SWEEPING@theap.c:336; tld-реестр под
+   subproc->tlds_lock) — кастом bun в форке 92ef6587 (маркеры «fork:»).
+3. **v3.6.0 УДАЛИЛ scavenger-тред целиком**: во всём src/ v3.6.0 и v3.7.2 нет
+   НИ ОДНОГО CreateThread/WaitOnAddress/WaitForSingleObject; отложенный purge
+   стал инлайн — mi_arenas_try_purge (arena/arena-alloc.c:525) на
+   освобождающем треде, время-гейт purge_expire, неблокирующий
+   mi_atomic_guard. Класс «mimalloc сам спавнит/ждёт треды» устранён у
+   апстрима архитектурно.
+4. v3.7.2: mi_lock_t рекурсивный (mutex+owner+count), _mi_thread_init_with_heap
+   переработан (_mi_prim_thread_init, detached-restore), scavenger-вызова нет.
+
+### Следствия для фикса (уточнение вариантов B-2068)
+- Вариант 1 хендоффа («освобождать once-SRW перед блокирующим ожиданием в
+  _mi_thread_init_with_heap init.c:374») — по бинарному анализу НЕ ПО АДРЕСУ:
+  блокирующие ожидания (CreateThread-старт-событие + CV-цикл state==2)
+  принадлежат Zig-спавнеру ПРИЛОЖЕНИЯ (0x30b220/0x30b5c0/0x51cdeec), не
+  mimalloc; на этом пути mimalloc в init ничего не ждёт.
+- Реальные рычаги:
+  (a) bun/opencode (Zig): не спавнить-и-ждать (handshake «started») внутри
+      пути первого malloc — инициализацию воркера отложить до возврата
+      malloc, handshake делать после;
+  (b) mimalloc-форк: минимизировать тело once (self-contained init без
+      аллокаций через внешний/Zig-диспетчер; release до любых внешних
+      вызовов) — соответствует варианту 2 хендоффа;
+  (c) апгрейд v3.6+ — гигиена (убирает mimalloc-собственные треды), но
+      дедлок opencode НЕ чинит: спавн-и-ждит — в приложении.
+- TNP-сторона: без изменений (FREELOCK — окно старта, v6 opt-in; v6-механика
+  подтверждена бинарно как принципиально необрабатываемая извне: цикл
+  перечитывает state).
