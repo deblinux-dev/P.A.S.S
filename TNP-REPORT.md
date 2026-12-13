@@ -2050,3 +2050,49 @@ Scavenger-гипотеза второй ИИ опровергнута; рабо�
   oven-sh fork / upstream; проверить v3.6+.
 - Предложить пользователю: сделать FREELOCK автоматическим для целей с
   данной сигнатурой (auto-detect по RVA-паттерну) — отдельное решение.
+
+## B-2067 (2026-12-13): АВТОФИКС FREELOCK — без флагов; полный реальный сценарий opencode.
+
+### Реальный сценарий opencode (с PASS_TNP_FREELOCK_RVA, до автофикса)
+- `opencode --help`: exit, 44 строки help, 7312 ловушек.
+- `opencode run "say hello world in one word"`: полный pipeline — CLI-старт,
+  SPAWN powershell (child-инжект сработал), banner «Bun v1.4.4 ... CPU:
+  sse42 popcnt» (CPUID-спуф подтверждён в рантайме), чистый exit без зависа.
+  (stdout пуст — модель/провайдер не сконфигурированы; важно: путь run
+  проходит, дедлока нет.)
+- Версия уточнена второй ИИ: npm opencode 2.4.2 = bun 1.4.4 (не 1.3.11),
+  mimalloc = oven-sh fork 92ef6587 (байт-в-байт 3.5.3).
+
+### АВТОФИКС (B-2067, pass_tnp.c)
+FREELOCK больше не требует флагов. Порядок армирования:
+1. явный `PASS_TNP_FREELOCK_RVA` (hex RVA SRW) — приоритет;
+2. АВТОДЕТЕКТ: скан образа main-exe по байтовому паттерну once-guard'а:
+   `k+0: 48 8D 0D disp32` (lea rcx,[rip+SRW]) + `k+7: FF 15 disp32`
+   (call [IAT] AcquireSRWLockExclusive) + `k+13: 31 C0` (xor eax,eax) +
+   `k+15: F0 48 0F B1 35 disp32` (lock cmpxchg [rip],rsi);
+   SRW = k+7+disp32; верификация: SRW в границах образа и слово == 0
+   (без бит флагов) на момент старта;
+3. `PASS_TNP_NO_FREELOCK=1` — выключить автофикс.
+Дизарм: state-слово [SRW-8] == 1 (once завершён) либо 300s cap.
+Важно: в паттерне учтены disp32-промежутки (первые попытки с 12-байтовым
+слитным паттерном и ModRM 0x0D не находили сигнатуру: реальный байт
+`31 c0` (не `33 c0`), ModRM cmpxchg = `35` (reg=rsi)).
+Автофикс нашёл guard на смещении 0x1290 (второй вход в ту же
+once-логику; SRW = 0x6AB15F0 — корректный).
+
+### Регресс (автофикс активен по умолчанию)
+- opencode --version (БЕЗ флагов): auto-armed rva=0x6ab15f0, exit 0,
+  stdout `opencode v2.4.2`;
+- bun-1.4.5-std --version: auto-armed rva=0x6ac8170 (свой once-SRW,
+  guard @0x1290 — тот же offset, у bun 1.4.5/1.4.4 идентичный guard),
+  exit 0, stdout `1.4.5`;
+- bun-1.4.5-std -e "console.log(40+2)": stdout `42`, exit 0;
+- bun-1.2.14 --version: паттерн не найден (старый mimalloc), автофикс не
+  армился, exit 0 — поведение не изменено.
+
+### Вывод
+opencode работоспособен под TNP из коробки (без env-флагов): --version,
+--help, run-pipeline с child-инжектом. bun-регресс зелёный.
+Ограничения прежние (см. B-2066): обнуление слова SRW в окно инициализации
+может задевать легитимные краткосрочные захваты (эмпирически чисто);
+механизм дизармируется по завершению once.

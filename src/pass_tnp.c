@@ -1275,50 +1275,106 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
                                      * seqР вЂ™Р’В» Р В Р вЂ  Р В Р’В»Р В РЎвЂўР В РЎвЂ“Р В Р’Вµ Р В РЎВР В Р’ВµР В Р’В¶Р В РўвЂР РЋРЎвЂњ Р РЋРІР‚С™Р В РЎвЂР В РЎвЂќР В Р’В°Р В РЎВР В РЎвЂ)         */
     for (;;) {
         /* B-2065: high-frequency lock-word history (PASS_TNP_LOCKWATCH_RVA),
-         * first ~15s every 10ms, log on change — correlates SRW acquisitions
-         * with trap activity to identify who holds the mimalloc arena lock. */
+         * first ~15s every 10ms, log on change. */
         static int lw_fast = -1;
         static char lw_env[64];
+        static unsigned long lw_rva = 0;
         if (lw_fast < 0) {
             lw_fast = (GetEnvironmentVariableA("PASS_TNP_LOCKWATCH_RVA", lw_env, sizeof(lw_env)) > 0) ? 1 : 0;
+            if (lw_fast) lw_rva = strtoul(lw_env, NULL, 16);
         }
-        if (lw_fast && tnp_nmods > 0) {
-            static int lw_ticks = 0;
-            static unsigned long lw_rva = 0;
-            if (!lw_rva) lw_rva = strtoul(lw_env, NULL, 16);
+        /* B-2067: FREELOCK auto-fix for the mimalloc once-SRW deadlock
+         * (opencode/bun: main holds the once via the owner field while
+         * mi_process_init spawns+waits a thread; second threads park on
+         * the SRW forever). Arming order:
+         *   1. explicit PASS_TNP_FREELOCK_RVA (hex RVA of the SRW);
+         *   2. auto-detect: scan main-exe image for the once-guard pattern
+         *      lea rcx,[rip+X]; call [IAT]; xor eax,eax; lock cmpxchg [rip+Y]
+         *      (SRW = lea target); auto mode off by PASS_TNP_NO_FREELOCK=1.
+         * Disarm: state word [SRW-8] == 1 (once finished) or 300s cap.       */
+        static int fl_state = -1;          /* -1 uninit, 1 armed, 0 off */
+        static unsigned long fl_rva = 0;
+        static int fl_ticks = 0;
+        static int lw_ticks = 0;
+        if (fl_state < 0) {
+            fl_state = 0;
+            char fe[64];
+            if (GetEnvironmentVariableA("PASS_TNP_NO_FREELOCK", fe, sizeof(fe)) == 0) {
+                if (GetEnvironmentVariableA("PASS_TNP_FREELOCK_RVA", fe, sizeof(fe)) > 0) {
+                    fl_rva = strtoul(fe, NULL, 16);
+                    if (fl_rva) {
+                        fl_state = 1;
+                        tnp_hangwatch_log("[FREELOCK] armed via env rva=0x%lx\r\n", fl_rva);
+                    }
+                }
+                else if (tnp_nmods > 0) {
+                    /* once-guard byte signature (opencode/bun):
+                     * k+0: 48 8D 0D disp32      lea rcx,[rip+X]  (X=SRW)
+                     * k+7: FF 15 disp32         call [IAT]  AcquireSRWLockExclusive
+                     * k+13: 31 C0               xor eax,eax
+                     * k+15: F0 48 0F B1 35 disp32  lock cmpxchg [rip+Y],rsi */
+                    unsigned char *p = (unsigned char *)tnp_mods[0].lo;
+                    uintptr_t span = tnp_mods[0].hi - tnp_mods[0].lo;
+                    for (uintptr_t k = 0; k + 24 < span; k++) {
+                        if (p[k] == 0x48 && p[k+1] == 0x8D && p[k+2] == 0x0D &&
+                            p[k+7] == 0xFF && p[k+8] == 0x15 &&
+                            p[k+13] == 0x31 && p[k+14] == 0xC0 &&
+                            p[k+15] == 0xF0 && p[k+16] == 0x48 &&
+                            p[k+17] == 0x0F && p[k+18] == 0xB1 && p[k+19] == 0x35) {
+                            int32_t d = 0;
+                            memcpy(&d, p + k + 3, 4);
+                            uintptr_t srw = tnp_mods[0].lo + k + 7 + (uintptr_t)d;
+                            uint64_t v0 = 0;
+                            uintptr_t pg0 = 0;
+                            if (srw > tnp_mods[0].lo && srw < tnp_mods[0].hi &&
+                                tnp_read_qword(srw, &v0, &pg0) && (v0 & ~((uint64_t)7)) == 0) {
+                                fl_rva = (unsigned long)(srw - tnp_mods[0].lo);
+                                fl_state = 1;
+                                tnp_hangwatch_log("[FREELOCK] auto-armed rva=0x%lx (guard @0x%Ix)\r\n",
+                                                  fl_rva, k);
+                            }
+                            break;
+                        }
+                    }
+                    if (fl_state == 0)
+                        tnp_hangwatch_log("[FREELOCK] auto-detect: pattern not found, off\r\n");
+                }
+            }
+        }
+        int fl_fast = ((fl_state == 1) || (lw_fast == 1)) && tnp_nmods > 0;
+        if (fl_fast) {
+            fl_ticks++;
             lw_ticks++;
-            if (lw_ticks > 15) { lw_fast = 0; continue; }  /* back to 1s mode */
+            if (fl_ticks > 30000) {  /* 300s cap on the 10ms cadence */
+                fl_state = 0;
+                fl_fast = 0;
+            }
+            if (lw_ticks > 15) lw_fast = 0;  /* LOCKHIST back to 1s mode */
             for (int i = 0; i < 100; i++) {   /* 100 x 10ms per outer tick */
                 Sleep(10);
-                uint64_t wv = 0;
-                uintptr_t wpg = 0;
-                static uint64_t lw_prev = (uint64_t)-1;
-                if (tnp_read_qword(tnp_mods[0].lo + lw_rva, &wv, &wpg) && wv != lw_prev) {
-                    tnp_hangwatch_log("[LOCKHIST] tick=%lu trap_tick=%lu word=0x%I64x\r\n",
-                                      (unsigned long)GetTickCount(),
-                                      (unsigned long)tnp_last_trap_tick(),
-                                      (unsigned long long)wv);
-                    lw_prev = wv;
-                }
-                /* B-2066 diagnostic: keep the once-SRW word free so second-thread
-                 * acquisitions take the fast path (main's recursion bypasses the
-                 * SRW via the owner field). Enable: PASS_TNP_FREELOCK_RVA.      */
-                {
-                    static char fl_env[64];
-                    static int fl_init = 0;
-                    static unsigned long fl_rva = 0;
-                    if (!fl_init) {
-                        fl_init = 1;
-                        if (GetEnvironmentVariableA("PASS_TNP_FREELOCK_RVA", fl_env, sizeof(fl_env)) > 0)
-                            fl_rva = strtoul(fl_env, NULL, 16);
+                if (fl_state == 1 && tnp_nmods > 0) {
+                    uint64_t sv = 0, wv2 = 0;
+                    uintptr_t pg3 = 0;
+                    if (tnp_read_qword(tnp_mods[0].lo + fl_rva - 8, &sv, &pg3) && sv == 1) {
+                        fl_state = 0;   /* once finished -> disarm */
+                        tnp_hangwatch_log("[FREELOCK] once done -> disarmed\r\n");
+                        continue;
                     }
-                    if (fl_rva) {
-                        uint64_t fv = 0;
-                        uintptr_t fpg2 = 0;
-                        if (tnp_read_qword(tnp_mods[0].lo + fl_rva, &fv, &fpg2) && (fv & 1)) {
-                            __try { *(volatile uint64_t *)(tnp_mods[0].lo + fl_rva) = 0; }
-                            __except (EXCEPTION_EXECUTE_HANDLER) { }
-                        }
+                    if (tnp_read_qword(tnp_mods[0].lo + fl_rva, &wv2, &pg3) && (wv2 & 1)) {
+                        __try { *(volatile uint64_t *)(tnp_mods[0].lo + fl_rva) = 0; }
+                        __except (EXCEPTION_EXECUTE_HANDLER) { }
+                    }
+                }
+                if (lw_fast && tnp_nmods > 0) {
+                    uint64_t wv = 0;
+                    uintptr_t wpg = 0;
+                    static uint64_t lw_prev = (uint64_t)-1;
+                    if (tnp_read_qword(tnp_mods[0].lo + lw_rva, &wv, &wpg) && wv != lw_prev) {
+                        tnp_hangwatch_log("[LOCKHIST] tick=%lu trap_tick=%lu word=0x%I64x\r\n",
+                                          (unsigned long)GetTickCount(),
+                                          (unsigned long)tnp_last_trap_tick(),
+                                          (unsigned long long)wv);
+                        lw_prev = wv;
                     }
                 }
             }
@@ -1828,6 +1884,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
     }
     return TRUE;
 }
+
 
 
 
