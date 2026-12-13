@@ -986,6 +986,7 @@ static uint64_t tnp_fx_words[8];
 static int tnp_fx_n = 0;
 static DWORD tnp_srw_waiter_tid = 0;
 static int tnp_unstick_fired = 0;
+static int tnp_brk_fired = 0; /* B-2068 v6: one-shot M2 breaker */
 static int tnp_realert_left = 0;
 
 static void tnp_dump_thread(DWORD tid, HANDLE th)
@@ -1307,7 +1308,7 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
                         tnp_hangwatch_log("[FREELOCK] armed via env rva=0x%lx\r\n", fl_rva);
                     }
                 }
-                else if (tnp_nmods > 0) {
+                else if (tnp_nmods > 0) { /* B-2068: pattern scan always runs (locates the SRW for the v6 breaker); FREELOCK zeroing itself only with explicit PASS_TNP_FREELOCK_RVA */
                     /* once-guard byte signature (opencode/bun):
                      * k+0: 48 8D 0D disp32      lea rcx,[rip+X]  (X=SRW)
                      * k+7: FF 15 disp32         call [IAT]  AcquireSRWLockExclusive
@@ -1329,6 +1330,9 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
                             if (srw > tnp_mods[0].lo && srw < tnp_mods[0].hi &&
                                 tnp_read_qword(srw, &v0, &pg0) && (v0 & ~((uint64_t)7)) == 0) {
                                 fl_rva = (unsigned long)(srw - tnp_mods[0].lo);
+                                /* B-2067 auto-arm (restored in B-2068): works
+                                 * for --version/-e/-help; server-mode limits
+                                 * documented in B-2068.                           */
                                 fl_state = 1;
                                 tnp_hangwatch_log("[FREELOCK] auto-armed rva=0x%lx (guard @0x%Ix)\r\n",
                                                   fl_rva, k);
@@ -1345,7 +1349,14 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
         if (fl_fast) {
             fl_ticks++;
             lw_ticks++;
-            if (fl_ticks > 30000) {  /* 300s cap on the 10ms cadence */
+            /* B-2068: time-box the zeroing to the startup window (~30s).
+             * The once-owner (main) stays parked forever by design (E8
+             * remains TEB), which permanently blocks re-initialization,
+             * so after the window the SRW self-stabilizes and zeroing
+             * would only race legitimate short acquisitions.            */
+            if (fl_ticks > 30) {
+                if (fl_state == 1)
+                    tnp_hangwatch_log("[FREELOCK] startup window over -> zeroing off\r\n");
                 fl_state = 0;
                 fl_fast = 0;
             }
@@ -1383,6 +1394,33 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
             Sleep(1000);
         }
         tnp_thread_inventory(); /* B-2065: thread lifecycle every tick */
+        /* B-2068 v6 one-shot breaker: main parked inside the mimalloc
+         * once (holds the once-SRW, waiters parked) while waiting on a
+         * heap Zig-futex M2 whose holder is itself parked on the SRW.
+         * Break M2 (word 1->0) and alert main: it resumes init and
+         * releases the SRW through the normal ntdll protocol, granting
+         * all parked waiters properly. One shot per process.            */
+        /* B-2068 v6 one-shot breaker (opt-in PASS_TNP_UNSTICK): did not
+         * resolve the cycle — main's wait is a condition loop.           */
+        if (getenv("PASS_TNP_UNSTICK") != NULL && !tnp_brk_fired && tnp_nmods > 0 && fl_rva != 0 && tnp_fx_n > 0) {
+            uint64_t wv3 = 0;
+            uintptr_t pg4 = 0;
+            if (tnp_read_qword(tnp_mods[0].lo + fl_rva, &wv3, &pg4) &&
+                (wv3 & 1) && wv3 != 1) {
+                for (int fi = 0; fi < tnp_fx_n; fi++) {
+                    uint64_t fw = 0;
+                    uintptr_t fpg5 = 0;
+                    if (tnp_read_qword((uintptr_t)tnp_fx_words[fi], &fw, &fpg5) && fw == 1) {
+                        __try { *(volatile uint64_t *)tnp_fx_words[fi] = 0; }
+                        __except (EXCEPTION_EXECUTE_HANDLER) { }
+                        tnp_hangwatch_log("[BRK] M2 futex 0x%I64x 1->0; main resumes, SRW release follows\r\n",
+                                          (unsigned long long)tnp_fx_words[fi]);
+                    }
+                }
+                tnp_alert_all();
+                tnp_brk_fired = 1;
+            }
+        }
         if (getenv("PASS_TNP_UNSTICK") != NULL && tnp_unstick_fired && tnp_realert_left > 0) {
             tnp_realert_left--;
             tnp_alert_all(); /* catch orphaned SRW waiters (race with reset) */
@@ -1884,6 +1922,10 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
     }
     return TRUE;
 }
+
+
+
+
 
 
 

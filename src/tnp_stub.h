@@ -10,9 +10,15 @@
  * B-2053: E9-трамплин CPUID с инлайн-масками — без #UD/VEH вовсе).
  * Референсная семантика: tnp_cpuid_spoof (дефолтный профиль, без
  * PASS_TNP_LZCNT_LEAF/LEAF7/LEAFD — с ними сайт остаётся на ud2).   */
+/* B-2068: биты 1 (PCLMULQDQ) и 25 (AES-NI) УДАЛЕНЫ из витрины —
+ * TNP их не эмулирует, а честный Penryn их не имеет; реклама без
+ * эмуляции = BoringSSL/aesni-x86_64-win.asm падает на первом TLS
+ * (server-mode), см. bun.report aes_hw_ctr32_encrypt_blocks.
+ * Отступление от байт-в-байт DR-витрины: у DR та же латентная мина
+ * (DR проверялся только на --version, где крипто не вызывается).     */
 #define TNP_L1_ECX_KEEP   0x0000E3FDu
-#define TNP_L1_ECX_EMU    ((1u << 1) | (1u << 19) | (1u << 20) | \
-                           (1u << 22) | (1u << 23) | (1u << 25))
+#define TNP_L1_ECX_EMU    ((1u << 19) | (1u << 20) | \
+                           (1u << 22) | (1u << 23))
 #define TNP_EXT_EDX_CLR   (((1u << 16) - 1u) << 16)   /* EDX 16..31 */
 
 /* тип латы на сайте */
