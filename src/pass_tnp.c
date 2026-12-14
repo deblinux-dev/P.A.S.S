@@ -1300,15 +1300,17 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
         if (fl_state < 0) {
             fl_state = 0;
             char fe[64];
-            if (GetEnvironmentVariableA("PASS_TNP_NO_FREELOCK", fe, sizeof(fe)) == 0) {
-                if (GetEnvironmentVariableA("PASS_TNP_FREELOCK_RVA", fe, sizeof(fe)) > 0) {
-                    fl_rva = strtoul(fe, NULL, 16);
-                    if (fl_rva) {
-                        fl_state = 1;
-                        tnp_hangwatch_log("[FREELOCK] armed via env rva=0x%lx\r\n", fl_rva);
-                    }
+            int nofl = GetEnvironmentVariableA("PASS_TNP_NO_FREELOCK", fe, sizeof(fe)) > 0;
+            /* B-2069: detection always runs (v7 breaker needs fl_rva);
+             * PASS_TNP_NO_FREELOCK only disables SRW-word zeroing.        */
+            if (GetEnvironmentVariableA("PASS_TNP_FREELOCK_RVA", fe, sizeof(fe)) > 0) {
+                fl_rva = strtoul(fe, NULL, 16);
+                if (fl_rva && !nofl) {
+                    fl_state = 1;
+                    tnp_hangwatch_log("[FREELOCK] armed via env rva=0x%lx\r\n", fl_rva);
                 }
-                else if (tnp_nmods > 0) { /* B-2068: pattern scan always runs (locates the SRW for the v6 breaker); FREELOCK zeroing itself only with explicit PASS_TNP_FREELOCK_RVA */
+            }
+            else if (tnp_nmods > 0) { /* pattern scan: locates the once-SRW for the v7 breaker; zeroing auto-arm unless NO_FREELOCK */
                     /* once-guard byte signature (opencode/bun):
                      * k+0: 48 8D 0D disp32      lea rcx,[rip+X]  (X=SRW)
                      * k+7: FF 15 disp32         call [IAT]  AcquireSRWLockExclusive
@@ -1330,11 +1332,13 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
                             if (srw > tnp_mods[0].lo && srw < tnp_mods[0].hi &&
                                 tnp_read_qword(srw, &v0, &pg0) && (v0 & ~((uint64_t)7)) == 0) {
                                 fl_rva = (unsigned long)(srw - tnp_mods[0].lo);
-                                /* B-2067 auto-arm (restored in B-2068): works
-                                 * for --version/-e/-help; server-mode limits
-                                 * documented in B-2068.                           */
-                                fl_state = 1;
-                                tnp_hangwatch_log("[FREELOCK] auto-armed rva=0x%lx (guard @0x%Ix)\r\n",
+                                if (!nofl) {
+                                    /* B-2067 auto-arm: works for --version/-e/
+                                     * -help; server-mode limits in B-2068.   */
+                                    fl_state = 1;
+                                }
+                                tnp_hangwatch_log("[FREELOCK] %s rva=0x%lx (guard @0x%Ix)\r\n",
+                                                  fl_state ? "auto-armed" : "located (zeroing off)",
                                                   fl_rva, k);
                             }
                             break;
@@ -1343,7 +1347,6 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
                     if (fl_state == 0)
                         tnp_hangwatch_log("[FREELOCK] auto-detect: pattern not found, off\r\n");
                 }
-            }
         }
         int fl_fast = ((fl_state == 1) || (lw_fast == 1)) && tnp_nmods > 0;
         if (fl_fast) {
@@ -1400,22 +1403,36 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
          * Break M2 (word 1->0) and alert main: it resumes init and
          * releases the SRW through the normal ntdll protocol, granting
          * all parked waiters properly. One shot per process.            */
-        /* B-2068 v6 one-shot breaker (opt-in PASS_TNP_UNSTICK): did not
-         * resolve the cycle — main's wait is a condition loop.           */
-        if (getenv("PASS_TNP_UNSTICK") != NULL && !tnp_brk_fired && tnp_nmods > 0 && fl_rva != 0 && tnp_fx_n > 0) {
+        /* B-2069 v7 one-shot breaker (B-2069 binary-confirmed protocol):
+         * main parks in the Zig spawner's SleepConditionVariableSRW loop
+         * (0x30b220); control block 0x38 {state@+4, SRW@+0x28, CV@+0x30}
+         * sits right before the once-SRW: block = SRW-0x28, state dword =
+         * SRW-0x24. The loop resumes only when state == 2 (v6 wrote 0 ->
+         * cmp != 2 -> re-park). Write state 1->2 and alert main: it
+         * completes the spawn, releases the once-SRW via the normal ntdll
+         * protocol and all parked waiters proceed. Opt-in
+         * PASS_TNP_UNSTICK=1 for now.                                      */
+        if (getenv("PASS_TNP_UNSTICK") != NULL && !tnp_brk_fired && tnp_nmods > 0 && fl_rva != 0) {
             uint64_t wv3 = 0;
             uintptr_t pg4 = 0;
             if (tnp_read_qword(tnp_mods[0].lo + fl_rva, &wv3, &pg4) &&
                 (wv3 & 1) && wv3 != 1) {
-                for (int fi = 0; fi < tnp_fx_n; fi++) {
-                    uint64_t fw = 0;
-                    uintptr_t fpg5 = 0;
-                    if (tnp_read_qword((uintptr_t)tnp_fx_words[fi], &fw, &fpg5) && fw == 1) {
-                        __try { *(volatile uint64_t *)tnp_fx_words[fi] = 0; }
-                        __except (EXCEPTION_EXECUTE_HANDLER) { }
-                        tnp_hangwatch_log("[BRK] M2 futex 0x%I64x 1->0; main resumes, SRW release follows\r\n",
-                                          (unsigned long long)tnp_fx_words[fi]);
-                    }
+                volatile uint32_t *statep =
+                    (volatile uint32_t *)(tnp_mods[0].lo + fl_rva - 0x24);
+                uint32_t st = 0;
+                __try { st = *statep; } __except (EXCEPTION_EXECUTE_HANDLER) { }
+                /* B-2069: the CV loop resumes only on state==2; observed
+                 * state at hang time was 0 (transitions happen elsewhere),
+                 * so write 2 whenever the deadlock signature holds.        */
+                if (st != 2) {
+                    __try { *statep = 2; }
+                    __except (EXCEPTION_EXECUTE_HANDLER) { }
+                    tnp_hangwatch_log("[BRK-v7] spawner state %u->2 @0x%Ix; alert all, main completes spawn\r\n",
+                                      (unsigned)st,
+                                      (uintptr_t)statep - tnp_mods[0].lo);
+                }
+                else {
+                    tnp_hangwatch_log("[BRK-v7] state already 2 - alert only\r\n");
                 }
                 tnp_alert_all();
                 tnp_brk_fired = 1;
@@ -1922,6 +1939,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
     }
     return TRUE;
 }
+
 
 
 
