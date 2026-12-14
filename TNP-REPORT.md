@@ -2306,3 +2306,103 @@ once-РІС…РѕРґ; Р°РїСЃС‚СЂРёРј-СЃРІРµСЂРєР° m
 - FREELOCK: РґРµС‚РµРєС†РёСЏ РІСЃРµРіРґР°; РЅСѓР»РµРЅРёРµ вЂ” env PASS_TNP_FREELOCK_RVA,
   РІС‹РєР» РїРѕ PASS_TNP_NO_FREELOCK (B-2067 Р°РІС‚Рѕ-Р°СЂРј СЃРѕС…СЂР°РЅС‘РЅ РґР»СЏ
   --version/-e/-help; РїСЂРѕРІРµСЂРµРЅРѕ: opencode --version exit 0, bun -e 42).
+
+## B-2071 (2026-12-14, первый ИИ): дырка v7 ЗАКРЫТА СТАТИЧЕСКИ — 0x6AB15CC мёртвое
+слово; ctl-блок спавнера HEAP (r13), cmp живёт на 0x30b4e2 = [ctl+4]; main в
+ФАЗЕ-2 (CV), фаза-1 транзитна; T паркуется ВНУТРИ call 0x30b920 с ctl+0x28 в
+руках; спека v8-корр + точные адреса рычагов для соурс-фикса.
+
+### Метод
+- opencode-1.19.6.exe (ocw.tgz, 213МБ), pefile+capstone. Линейный проход .text =
+  21,836,341 инсн; FF15/E8-сканы; побайтовый дизасм спавн-кластера. Скрипты:
+  scripts/b2071/{closer,closer2,closer3}.py (логи closer*.out).
+
+### Спавнер 0x30b220 (func 0x30b220-0x30b5b4) — до байта
+- thread-obj 0x188: alloc @0x30b2c0, ctl 0x38: alloc @0x30b3a1 — оба `call 0x7660`
+  (Zig-GPA) ⇒ ОБА В HEAP. r14=thread-obj, r13=ctl.
+- init ctl: [r13]=1 (refcnt) @0x30b412; cfg 16Б @+8 (0x30b41a); link @+0x18
+  (0x30b42d); owner=thread-obj @+0x20 (0x30b431); SRW@+0x28 и CV@+0x30 обнулены
+  (0x30b43c); `AcquireSRWLockExclusive(ctl+0x28)` @0x30b444.
+- spawn `call 0x30b5c0` @0x30b4af (ret 0x30b4b4); state=1 @0x30b4b8;
+  rbx=ctl+0x30 @0x30b4c0; r14=SleepConditionVariableSRW IAT @0x30b4c4.
+- ЦИКЛ @0x30b4d0: rcx=rbx (CV=ctl+0x30), rdx=rdi (SRW=ctl+0x28), r8d=INFINITE,
+  `call r14` = **41 FF D6, 3 байта, ret=0x30b4e2** → `cmp dword [r13+4],2`
+  (41 83 7C 24 04 02, 5Б) @0x30b4e2 → `jne 0x30b4d0` @0x30b4e7 →
+  `ReleaseSRWLockExclusive(ctl+0x28)` @0x30b4ec.
+- ОТВЕТ на вопрос «cmp при 0x30b220 — по какому адресу»: 0x30b220 — старт ФУНКЦИИ;
+  cmp = **[heap_ctl + 4]**, статического адреса у state НЕТ. ctl = r13, живёт
+  только в регистре/стеке.
+
+### 0x6AB15CC — мёртвое слово (вердикт по v7)
+- .data va=0x6992000 rawsz=0x1BC00 vsz=0x1FDF24 ⇒ 0x6AB15CC в zero-fill (bss).
+- Линейный проход: **0 ссылок** на 0x6AB15C0..0x6AB15DF во всём .text. Реальный
+  статический кластер: 0x6AB15E8 (tid-cache once: cmpxchg sites A/B @0x129f/@0x4f38),
+  0x6AB15F0 (once-SRW, 4 lea @0x1290/0x12cb/0x4f29/0x4f64), 0x6AB1600+ (прочие).
+- v7 написал 2 в bss-мусор; наблюдённый 0 — просто значение мёртвого слова.
+  Интуиция «ожидал 1» верна по сути, но 1 лежит в [ctl+4] (запись main @0x30b4b8;
+  T до establishment @0x30b827 не дошёл). Алярм v7 дал main один CV-цикл
+  (cmp [ctl+4]=1 ≠ 2 → re-park) — ровно как v6, значение не участвовало.
+
+### Wrapper тела треда 0x30b6e0 (func 0x30b6e0-0x30b913) — установочный блок
+- Путь T: trampoline 0x51ce030 → TLS-init 0x51ce098 (флаг 0x69b1ce8 + Fls-подготовка,
+  **БЕЗ mimalloc-malloc**) → thunk 0x30b6c0 → `call 0x30b6e0`.
+- 0x30b702 rbx=ctl+0x28; 0x30b709 `AcquireSRWLockExclusive(ctl+0x28)` (успех — main
+  в CV-сне, Sleep освободил SRW); 0x30b70f assert state==1 (иначе паника 0x121);
+  stack-limits/TLS-реестр; 0x30b7a7 **`call 0x30b920` (реальное тело) С УДЕРЖАНИЕМ
+  ctl+0x28**; тело аллоцирует ноду 0x18 через 0x959C0 @0x30bc45 (ret 0x30bc4a)
+  → mimalloc → once site B @0x4f29 → SRW 0x6AB15F0 → **парковка навсегда**;
+  establishment — только ПОСЛЕ возврата тела: state=2 @0x30b827,
+  `WakeConditionVariable(ctl+0x30)` @0x30b832, Release @0x30b83b.
+- TLS-attach (cb 0x5850) allocation-free ⇒ LdrpInitializeThread завершается всегда
+  ⇒ CreateThread возвращается всегда ⇒ **main всегда в фазе-2 (CV-цикл)**; фаза-1
+  транзитна. Двойное подтверждение: ret-адрес «+30B4E2» из дампа B-2065 = ret
+  3-байтового `call r14` CV-вызова (spawn-вызов дал бы 0x30b4b4) ⇒ трактовка
+  B-2069 «main внутри CreateThread» — стейл-фрейм +51CDF62 (CreateThread уже
+  завершился; парадокс-наблюдение B-2070 «кто ждёт старт-событие?» снято: никто).
+
+### Уточнённый дедлок-цикл (v3, статически полный)
+1. main: once-SRW 0x6AB15F0 захвачен в mi_process_init → вложенная аллокация →
+   Zig-диспетчер 0xc90e0 → (indirect) 0x30adf0 → 0x30af10 (ret 0x30b0e2) →
+   спавнер 0x30b220; spawn+handshake целиком ВНУТРИ once-тела.
+2. main: Acquire(ctl+0x28), spawn, state=1, CV-сон на ctl+0x30 (Sleep отдал SRW).
+3. T: attach (без аллокаций) → wrapper: Acquire(ctl+0x28) — УСПЕХ → **call 0x30b920
+   с ctl+0x28 в руках** → нода 0x18 (0x959C0 @0x30bc45) → once-SRW → park.
+4. T держит ctl+0x28 и once-SRW-ожидание; state навсегда 1; main спит на ctl+0x30.
+   Один узел — once-SRW; НОВОЕ РЕБРО против модели B-2069: T паркуется с
+   ctl+0x28 удержанным (вот почему FREELOCk-случайные прорывы дают половинчатый
+   прогресс, а «внешний CV-стимул» без влияния на once-SRW не работает вообще).
+
+### v8-корр (закрытие модели; НЕ production)
+- Захват ctl: одноразовый log-BP @0x30b4d0 → rcx=ctl+0x30, rdx=ctl+0x28 (цикл
+  возвращает туда на каждом пробуждении); кросс-чек: HANGW rcx парковки main.
+  ctl = rcx − 0x30.
+- Валидация дампа 0x38 @ctl: [+0]refcnt≥1; [+4]==1; [+0x18]==0 (wrapper обнулил
+  @0x30b724); [+0x20]=ptr thread-obj; [+0x28] SRW held (T); [+0x30] CV.
+- Воздействие: state=2 @ctl+4 (=rcx−0x2C) + NtAlertThreadByThreadId(main_tid).
+  ОГОВОРКИ: (i) если T ещё не прошёл 0x30b70f — сработает assert-паника 0x121
+  (писать только по полному дедлок-сигнату, одноразово); (ii) main выйдет из
+  цикла и сделает Release(ctl+0x28) @0x30b4ec при Т-владении — SRW дважды-владелец,
+  позднее T сделает второй Release (0x30b83b) ⇒ вероятна отложенная порча/краш;
+  (iii) после выхода main init завершится, once отпустится, T продолжится и сам
+  запишет state=2/Wake повторно (безвредно). Критерий закрытия: процесс резюме-
+  мируется и доживает до запросов — модель доказана; дальнейшая стабильность не
+  гарантируется (этоDiagnostic, не фикс).
+
+### Для второй ИИ — точные адреса рычагов соурс-фикса
+- (a) bun/Zig (0x30b6e0): establishment (state=2/Wake/Release @0x30b827/32/3b)
+  выполняется ПОСЛЕ `call 0x30b920` @0x30b7a7 и ПОД ctl+0x28 ⇒ перенос
+  establishment ПЕРЕД вызовом тела (или pre-alloc ноды 0x18 вне mimalloc) разрывает
+  цикл даже при once-SRW-конфликте.
+- (b) fork mimalloc: ничто внутри once-тела (sites A/B @0x1290/0x4f29) не должно
+  спавнить-и-ждать/аллокировать через внешний диспетчер; spawn+handshake целиком
+  из init@0x1320 (недостающее ребро init→0xc90e0→0x30adf0 indirect — закрывается
+  bp @0x30b220 + backtrace, как планировано).
+- Breakpoint-план финала (4 одноразовых log-BP, без останова): 0x30b4d0 (rcx/rdx),
+  0x30b827 (store-2: подтверждение establishment), 0x30bc45 (парк-путь T),
+  0x30b220 (backtrace). Проверка фазы main — hp 0x30b4d0: попадания = фаза-2
+  (ожидаемо всегда); ноль попаданий = фаза-1 (теперь не ожидается никогда).
+- FREELOCK в server-mode по-прежнему выключен (B-2068); CLI auto-arm не трогали.
+
+### Статус
+- --version/--help/bun -e: зелёные (auto-FREELOCK). server-mode: дедлок (v3-модель
+  полная); v8-корр — Diagnostic opt-in, производство ждёт соурс-фикс (a)/(b).
