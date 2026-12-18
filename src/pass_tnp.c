@@ -985,8 +985,9 @@ static int tnp_read_qword(uintptr_t a, uint64_t *out, uintptr_t *cached)
 static uint64_t tnp_fx_words[8];
 static int tnp_fx_n = 0;
 static DWORD tnp_srw_waiter_tid = 0;
+static uint64_t tnp_srw_waiter_rsp = 0; /* B-2071: T2 stack anchor for ctl */
 static int tnp_unstick_fired = 0;
-static int tnp_brk_fired = 0; /* B-2068 v6: one-shot M2 breaker */
+static int tnp_brk_stage = 0; /* B-2071 v8.2: two-stage breaker (0 none, 1 state-set, 2 done) */
 static int tnp_realert_left = 0;
 
 static void tnp_dump_thread(DWORD tid, HANDLE th)
@@ -1027,9 +1028,9 @@ static void tnp_dump_thread(DWORD tid, HANDLE th)
         if (in_img && tnp_nmods > 0 &&
             c.Rcx == (uint64_t)(tnp_mods[0].lo + 0x6AB15F0)) {
             tnp_srw_waiter_tid = tid;
-            tnp_hangwatch_log("[UNSTICK] SRW waiter captured tid=%lu rcx=%I64x\n", (unsigned long)tid, (unsigned long long)c.Rcx);
+            tnp_srw_waiter_rsp = c.Rsp; /* B-2071: T2 stack anchor (ctl spill) */
+            tnp_hangwatch_log("[UNSTICK] SRW waiter captured tid=%lu rcx=%I64x\r\n", (unsigned long)tid, (unsigned long long)c.Rcx);
         }
-            tnp_hangwatch_log("[UNSTICK] SRW waiter captured tid=%lu rcx=%I64x\n", (unsigned long)tid, (unsigned long long)c.Rcx);
     }
     /* Р РЋРІР‚С›Р РЋР Р‰Р РЋР вЂ№Р В РЎвЂќР РЋР С“/Р В Р’В»Р В РЎвЂўР В РЎвЂќ-Р В Р’В°Р РЋР вЂљР В РЎвЂ“Р РЋРЎвЂњР В РЎВР В Р’ВµР В Р вЂ¦Р РЋРІР‚С™Р РЋРІР‚в„–: WaitOnAddress(RCX=addr,RDX=&cmp,R8=size,R9=to),
        SRW(RCX=PSRWLOCK): Р В РўвЂР В Р’В°Р В РЎВР В РЎвЂ” Р В РЎвЂ”Р В Р’В°Р В РЎВР РЋР РЏР РЋРІР‚С™Р В РЎвЂ Р В РЎвЂ”Р В РЎвЂў RCX Р В РЎвЂ RDX (Р В Р’В·Р В Р вЂ¦Р В Р’В°Р РЋРІР‚РЋР В Р’ВµР В Р вЂ¦Р В РЎвЂР В Р’Вµ Р РЋР С“Р В Р’В»Р В РЎвЂўР В Р вЂ Р В Р’В° Р В Р’В»Р В РЎвЂўР В РЎвЂќР В Р’В°) */
@@ -1403,40 +1404,82 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
          * Break M2 (word 1->0) and alert main: it resumes init and
          * releases the SRW through the normal ntdll protocol, granting
          * all parked waiters properly. One shot per process.            */
-        /* B-2069 v7 one-shot breaker (B-2069 binary-confirmed protocol):
-         * main parks in the Zig spawner's SleepConditionVariableSRW loop
-         * (0x30b220); control block 0x38 {state@+4, SRW@+0x28, CV@+0x30}
-         * sits right before the once-SRW: block = SRW-0x28, state dword =
-         * SRW-0x24. The loop resumes only when state == 2 (v6 wrote 0 ->
-         * cmp != 2 -> re-park). Write state 1->2 and alert main: it
-         * completes the spawn, releases the once-SRW via the normal ntdll
-         * protocol and all parked waiters proceed. Opt-in
-         * PASS_TNP_UNSTICK=1 for now.                                      */
-        if (getenv("PASS_TNP_UNSTICK") != NULL && !tnp_brk_fired && tnp_nmods > 0 && fl_rva != 0) {
+        /* B-2071 v8.2 two-stage breaker (opt-in PASS_TNP_UNSTICK=1).
+         * B-2069/71 binary map: main holds the static once-SRW and waits
+         * on the spawner's heap ctl-SRW (ctl+0x28, Q = park rcx); the
+         * spawned thread T holds ctl+0x28 (its wrapper) and parks on the
+         * static once-SRW inside its body's first malloc.
+         * Stage 1: write state 1->2 at Q-0x24 (spawner's CV loop needs
+         *   state==2 to finish establishment) + alert.
+         * Stage 2: zero the heap SRW word Q so main fast-path acquires,
+         *   sees state==2 and completes the spawn; then main exits the
+         *   once and releases the static SRW, granting T properly.
+         * Caveats (B-2071): early firing hits the assert; double-ownership
+         * of ctl+0x28 may cause a delayed crash — model closure, not
+         * production.                                                     */
+        if (getenv("PASS_TNP_UNSTICK") != NULL && tnp_brk_stage < 2 && tnp_nmods > 0 && fl_rva != 0) {
             uint64_t wv3 = 0;
             uintptr_t pg4 = 0;
             if (tnp_read_qword(tnp_mods[0].lo + fl_rva, &wv3, &pg4) &&
-                (wv3 & 1) && wv3 != 1) {
-                volatile uint32_t *statep =
-                    (volatile uint32_t *)(tnp_mods[0].lo + fl_rva - 0x24);
-                uint32_t st = 0;
-                __try { st = *statep; } __except (EXCEPTION_EXECUTE_HANDLER) { }
-                /* B-2069: the CV loop resumes only on state==2; observed
-                 * state at hang time was 0 (transitions happen elsewhere),
-                 * so write 2 whenever the deadlock signature holds.        */
-                if (st != 2) {
-                    __try { *statep = 2; }
-                    __except (EXCEPTION_EXECUTE_HANDLER) { }
-                    tnp_hangwatch_log("[BRK-v7] spawner state %u->2 @0x%Ix; alert all, main completes spawn\r\n",
-                                      (unsigned)st,
-                                      (uintptr_t)statep - tnp_mods[0].lo);
+                (wv3 & 1) && wv3 != 1 && tnp_srw_waiter_rsp != 0) {
+                /* locate Q: the spawner's heap ctl SRW address, spilled in
+                 * T2's wrapper frame (scan its stack for a 16-aligned heap
+                 * pointer whose word has bit0 and whose state field fits). */
+                for (uint64_t a = tnp_srw_waiter_rsp; a < tnp_srw_waiter_rsp + 0x4000; a += 8) {
+                    uint64_t q = 0;
+                    uintptr_t cpg = 0;
+                    if (!tnp_read_qword(a, &q, &cpg)) continue;
+                    if (q < 0x10000 || (q & 0xF) != 8) continue;
+                    uint64_t srwq = 0;
+                    if (!tnp_read_qword(q, &srwq, &cpg)) continue;
+                    uint64_t stq = 0;
+                    if (!tnp_read_qword(q - 0x24, &stq, &cpg)) continue;
+                    uint32_t st = (uint32_t)stq;
+                    if (tnp_brk_stage == 0 && st == 1) {
+                        __try { *(volatile uint32_t *)(q - 0x24) = 2; }
+                        __except (EXCEPTION_EXECUTE_HANDLER) { }
+                        tnp_hangwatch_log("[BRK-v8.2] stage1: state 1->2 @0x%I64x (Q=0x%I64x); alert main\r\n",
+                                          (unsigned long long)(q - 0x24),
+                                          (unsigned long long)q);
+                        tnp_alert_all();
+                        tnp_brk_stage = 1;
+                    }
+                    else if (tnp_brk_stage == 1 && st == 2 && (srwq & 1) && srwq != 1) {
+                        /* main is parked on the heap SRW re-acquire */
+                        __try { *(volatile uint64_t *)q = 0; }
+                        __except (EXCEPTION_EXECUTE_HANDLER) { }
+                        tnp_hangwatch_log("[BRK-v8.2] stage2: heap SRW 0x%I64x zeroed; alert main, spawn completes\r\n",
+                                          (unsigned long long)q);
+                        tnp_alert_all();
+                        tnp_brk_stage = 2;
+                    }
+                    else if (tnp_brk_stage == 2 && st == 2) {
+                        /* B-2071 v8.3: main's spawn loop is INSIDE its once
+                         * body (static once-SRW held throughout); T's first
+                         * body malloc parks on it, so the handshake never
+                         * fires. Zero the static SRW for this window: T's
+                         * malloc passes, handshake completes, main exits
+                         * the spawn loop and closes the once (its release
+                         * on word=0 is benign).                        */
+                        uint64_t sv2 = 0;
+                        uintptr_t pg6 = 0;
+                        if (tnp_read_qword(tnp_mods[0].lo + fl_rva, &sv2, &pg6) &&
+                            (sv2 & 1) && sv2 != 1) {
+                            __try { *(volatile uint64_t *)(tnp_mods[0].lo + fl_rva) = 0; }
+                            __except (EXCEPTION_EXECUTE_HANDLER) { }
+                            tnp_hangwatch_log("[BRK-v8.3] static once-SRW 0x%I64x zeroed (word=0x%I64x); T body passes, handshake fires\r\n",
+                                              (unsigned long long)(tnp_mods[0].lo + fl_rva),
+                                              (unsigned long long)sv2);
+                            tnp_alert_all();
+                            tnp_brk_stage = 3;
+                        }
+                    }
                 }
-                else {
-                    tnp_hangwatch_log("[BRK-v7] state already 2 - alert only\r\n");
-                }
-                tnp_alert_all();
-                tnp_brk_fired = 1;
             }
+        }
+        if (getenv("PASS_TNP_UNSTICK") != NULL && tnp_unstick_fired && tnp_realert_left > 0) {
+            tnp_realert_left--;
+            tnp_alert_all(); /* catch orphaned SRW waiters (race with reset) */
         }
         if (getenv("PASS_TNP_UNSTICK") != NULL && tnp_unstick_fired && tnp_realert_left > 0) {
             tnp_realert_left--;
@@ -1597,7 +1640,7 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
                                 memset(&tbi, 0, sizeof(tbi));
                                 LONG qst = pQIT(wh, 0 /* ThreadBasicInformation */, &tbi, sizeof(tbi), NULL);
                                 wteb = (uintptr_t)tbi.TebBase;
-                                tnp_hangwatch_log("[UNSTICK] waiter tid=%lu QIT st=0x%lx teb=0x%I64x\n", (unsigned long)tnp_srw_waiter_tid, (unsigned long)qst, (unsigned long long)wteb);
+                                tnp_hangwatch_log("[UNSTICK] waiter tid=%lu QIT st=0x%lx teb=0x%I64x\r\n", (unsigned long)tnp_srw_waiter_tid, (unsigned long)qst, (unsigned long long)wteb);
                             }
                             if (wh != NULL) CloseHandle(wh);
                         }
@@ -1939,6 +1982,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
     }
     return TRUE;
 }
+
+
 
 
 
