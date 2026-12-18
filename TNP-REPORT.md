@@ -2720,3 +2720,42 @@ diff -ur src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb/src/theap.c src/m
    // below right now. Only this thread takes the state out of RUNNING, so past this check they are ours.
 
 ```
+﻿
+## B-2073-RETEST (2026-12-13): opencode-fixed.exe под TNP — handshake работает,
+фикс неполный: дедлок мигрировал в node-push.
+
+### Верификация
+- SHA256 байт-в-байт: 7d19bec5...251bc5 ✓; тромполин в файле: call-site
+  0x30b7a7 = e8 94 10 13 05 → 0x543C840; тромполин: push rax / state=2
+  [rsi+4] / lea rcx,[rsi+0x30] / WakeCV / ReleaseSRW / pop rax / lea
+  rcx,0x6B5A888 / mov rdx,r14 / jmp 0x30b920 ✓. Нативный прогон: та же
+  «missing SSE4.2» ошибка — PE цел.
+
+### Матрица под TNP
+| Конфиг | --version | run (server) |
+|---|---|---|
+| fixed + NO_FREELOCK | HANG: 4 тела на статическом SRW (node-push), main на syscall 0x170/handle 0x17C | не тестировался (вис) |
+| fixed + auto-FREELOCK | ТИХАЯ СМЕРТЬ на конце init (1198 ловушек, 0 stdout/stderr) | тихий exit |
+| old + auto-FREELOCK | работает (B-2066/67) | тихий exit (B-2068) |
+
+### Анализ
+Тромполин устранял фазу-2 (heap-ctl парк исчез ✓ — handshake жив), но
+注册-node-push тела по-прежнему требует статический once-SRW, который
+держит main весь спавн-цикл (внутри once-body). Без FREELOCK: тела
+паркуются на статическом (main ждёт регистрации). С FREELOCK: тела
+BOUNCE через once на полy-init (B-2069 механика) → тихий краш раньше
+вывода --version. Т.е. bайт-патч реализовал handshake-половину; обязательное
+условие (пре-аллокация ноды в родителе, разведение spawned/registered)
+байт-патчем не выполнено — оно и осталось единственным недостающим.
+
+### Спецификация второго патча (для второй ИИ)
+1. В спавн-функции ДО CreateThread: main (рекурсивный путь malloc,
+   owner==self — безопасно) аллоцирует ноду 0x18 через 0x959C0 и кладёт
+   указатель в ctl+0x20 (слот свободен: [+0x20]=0).
+2. Тромполин 0x543C840: перед jmp 0x30b920 загрузить r14 (нода) из
+   [rsi+0x20] (rsi = ctl base — уже используется: mov [rsi+4],2).
+3. Тело 0x30b920: внутренний alloc ноды (call 0x959C0 @0x30bc45) —
+   сделать условным по [ctl+0x20]!=0 (использовать переданную ноду), либо
+   NOP-allocation с подстановкой r14.
+После патча: под TNP node-push не входит в once → ни парка, ни bounce.
+Ретест-матрица та же (NO_FREELOCK включать, UNSTICK не включать).
