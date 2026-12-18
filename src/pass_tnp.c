@@ -1417,7 +1417,7 @@ static DWORD WINAPI tnp_hangwatch(LPVOID arg)
          * Caveats (B-2071): early firing hits the assert; double-ownership
          * of ctl+0x28 may cause a delayed crash — model closure, not
          * production.                                                     */
-        if (getenv("PASS_TNP_UNSTICK") != NULL && tnp_brk_stage < 2 && tnp_nmods > 0 && fl_rva != 0) {
+        if (getenv("PASS_TNP_UNSTICK") != NULL && tnp_brk_stage < 3 && tnp_nmods > 0 && fl_rva != 0) {
             uint64_t wv3 = 0;
             uintptr_t pg4 = 0;
             if (tnp_read_qword(tnp_mods[0].lo + fl_rva, &wv3, &pg4) &&
@@ -1982,6 +1982,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
     }
     return TRUE;
 }
+
 
 
 

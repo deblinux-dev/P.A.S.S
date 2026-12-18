@@ -2406,3 +2406,38 @@ once-РІС…РѕРґ; Р°РїСЃС‚СЂРёРј-СЃРІРµСЂРєР° m
 ### Статус
 - --version/--help/bun -e: зелёные (auto-FREELOCK). server-mode: дедлок (v3-модель
   полная); v8-корр — Diagnostic opt-in, производство ждёт соурс-фикс (a)/(b).
+﻿
+## B-2072 (2026-12-13): v8.2/v8.3 — все такты сработали, дедлок НЕ разрывается
+извне. Окончательный вердикт: SRW-waiter извне не грантуется.
+
+### Реализация (pass_tnp.c, opt-in PASS_TNP_UNSTICK=1)
+Много-тактный breaker с T2-стек анкором (скан стека SRW-waiter'а на спил
+Q=ctl+0x28 с валидацией {state==1, SRW bit0}; маска (q&0xF)==8):
+- stage1: state 1->2 @Q-0x24 (cmp [r13+4],2 протокол B-2071) + alert —
+  РАБОТАЕТ: main сдвигается (парк CV-wait -> re-acquire heap-SRW);
+- stage2: zero heap-SRW Q + alert — РАБОТАЕТ: main снова паркуется на Q
+  (новый виток спавна — спавн-цикл ВНУТРИ once-body main'а);
+- stage3: zero статического once-SRW (word=0xf99adffb03 -> 0) + alert —
+  РАБОТАЕТ (слово обнулён), но НЕ грантует: T (tid, rcx=static) остаётся
+  запаркованным, main остаётся на heap-SRW, 0 ловушек, процесса нет.
+- Попутно: фикс C1004 (два разорванных строковых литерала после
+  line-surgery); NO_FREELOCK не блокирует скан-детект (breaker'у нужен
+  fl_rva); fired-only-after-write; гейт stage3 (brk_stage<3).
+
+### Вердикт (тройное подтверждение B-2068)
+Заснувший в AcquireSRWLockExclusive waiter не грантуется извне НИКАК:
+ни alert (NtWaitForAlertByThreadId wake -> retry без CAS-успеха), ни
+zero слова (retry читает wait-block grant-флаг, выставляемый только
+release-путём ntdll). Все breakers, опирающиеся на разбуживание
+парковщиков, — тупиковый класс. Единственная работавшая TNP-стратегия —
+ПРЕДОТВРАЩЕНИЕ парковки (FREELOCK, B-2066/67), с известной ценой
+(half-init bounce под нагрузкой).
+
+### Финальный статус opencode под TNP
+- --version/-e/-help: работает из коробки (auto-FREELOCK, B-2067).
+- server-mode (run/serve): ТОЛЬКО после фикса в сорцах — рычаги до байта
+  (B-2071): (a) bun 0x30b6e0: establishment перед call 0x30b920 / pre-alloc
+  ноды вне mimalloc; (b) fork: self-contained once-тело. До того —
+  server-mode через DR-режим (оракул зелёный, B-2068).
+- Breaker-пути (v8.2/v8.3): opt-in PASS_TNP_UNSTICK, оставлены как
+  диагностический инструмент закрытия модели (выполнены все такты).
