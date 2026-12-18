@@ -2441,3 +2441,282 @@ release-путём ntdll). Все breakers, опирающиеся на разб
   server-mode через DR-режим (оракул зелёный, B-2068).
 - Breaker-пути (v8.2/v8.3): opt-in PASS_TNP_UNSTICK, оставлены как
   диагностический инструмент закрытия модели (выполнены все такты).
+
+## B-2073 (2026-12-18, первый ИИ): сорс-фикс + хирургический байт-патч
+opencode-fixed.exe — establishment ПЕРЕД телом треда; цикл разорван структурно;
+регрессия под wine зелёная; mimalloc-гигиена (вектор-1) оформлена diff'ом.
+
+### 0. Что выбрано и почему (ответ на вектор-задачу)
+- **Вектор-2 (ПРИОРИТЕТ ФАКТИЧЕСКИЙ): перенос establishment (state=2 → WakeCV →
+  ReleaseSRW) ПЕРЕД вызовом тела треда** в обёртке 0x30b6e0. Реализован И как
+  сорц-эквивалент, И как байт-патч готовых бинарников (см. ниже).
+- **Вектор-1 (scavenger-гейт init.c:429–431) — НЕ разрывает дедлок**, но оставлен
+  как гигиенический патч форка (порт v3.6.0, diff приложен, собирается, смоук
+  зелёный). Доказательства, что спавн-кластер 0x30b220 ≠ scavenger:
+  1) B-2066 (runtime, WATCH): в зависшем процессе хэндл scavenger [0x6ab1790]=0,
+     _mi_scavenger_running [0x6acb3a8]=0 — scavenger НЕ спавнился;
+  2) B-2073 (static): ни один из 8 вызывателей 0x30b220 не достижим из
+     поддерева mi_process_init (0x1320, 164 функции по графу вызовов) — ребро
+     init→спавнер КОСВЕННОЕ и живёт в JSC/Zig-слое (0x46269e0/0x46285a0/0x47a00b0
+     → 0x30adf0 → 0x30af10 → 0x30b220), не в mimalloc;
+  3) entry заспавненного треда = 0x51ce030 (Zig-трамплин), а не
+     mi_scavenger_thread_main (C-функция без аллокаций).
+- Вектор-3 (self-contained once-тело) — отвергнут: не выразим байт-патчем,
+  избыточен при векторе-2, ломает инварианты once-протокола mimalloc.
+
+### 1. Уточнение семантики кластера (важно для соурс-фикса)
+Полный дизасм обёртки 0x30b6e0 (B-2073) показал: **establishment — это сигнал
+ЗАВЕРШЕНИЯ РЕГИСТРАЦИИ треда, а не «старта»**: обёртка = acquire(ctl+0x28) →
+assert state==1 → чтение task-ноды/thread-obj → стек-лимиты → **тело 0x30b920
+(push треда в глобальный реестр .data:0x6B5A888, нода 0x18 через malloc
+0x959c0)** → TLS current-thread ([tls+0x31d0]) → state=2/Wake/Release →
+refcnt-- → дестрой ноды. Родитель 0x30b220 в CV-цикле ждёт state==2, т.е.
+ждёт ПОЛНОЙ регистрации. 0x30b220 = «spawn + дождаться регистрации»
+(не spawn-and-continue). Следствие: перенос establishment до тела ослабляет
+гарантию «state==2 ⇒ тред в реестре» до «state==2 ⇒ обёртка вошла и взяла
+хендшейк»; потребитель handshake (хвост спавнера 0x30b4e9-0x30b530) реестр не
+читает (только refcount-очистка), окно между сигналом и фактической записью в
+реестр в нормальном исполнении — микросекунды. Для соурс-фикса в bun это надо
+учесть (см. п.5) — либо pre-alloc ноды в родителе (требование задачи), либо
+явное разделение «spawned»/«registered».
+
+### 2. Байт-патч (готовые бинарники; идентичен соурс-фиксу вектора-2)
+База: npm opencode-windows-x64 1.19.6 (213 026 184 Б) и 2.4.2 (278 504 840 Б);
+сайты патча байт-в-байт идентичны (один bun-1.4.4-рантайм). Скрипт:
+scripts/b2073/make_fixed.py (якоря проверяются перед записью).
+
+| # | RVA | было | стало | смысл |
+|---|-----|------|-------|-------|
+| A | 0x30b79d..0x30b7a6 (10Б) | lea rcx,[реестр]; mov rdx,r14 | 10×NOP | подготовка аргументов тела переехала в трамплин |
+| B | 0x30b7a7 (5Б) | E8 call 0x30b920 (тело) | E8 call 0x543C840 (трамплин) | тело теперь после establishment |
+| C | 0x30b827..0x30b840 (26Б) | state=2; WakeCV; ReleaseSRW | 26×NOP | поздний establishment нейтрализован (иначе двойной Release SRW) |
+| D | 0x543C840 (43Б, было 0xCC-филлер) | — | трамплин (ниже) | ранний establishment + хвостовой jmp в тело |
+| E | .text VirtualSize | 0x543b83b | 0x543B880 | маппит трамплин (конец 0x543c880 < .rdata 0x543d000; raw 0x543ba00 покрывает) |
+| F | security dir | 0xcb24800/0x3d88 | 0/0 | подпись снята (патч делает её недействительной) |
+| G | CheckSum | — | пересчитан | 2.4.2: 0x109aa326; 1.19.6: 0xcb2bd42 |
+
+Трамплин 0x543C840 (43 байта, цели верифицированы capstone-detail):
+```
+0x543c840: push rax                          ; выравнивание (Win64: rsp%16==0 перед call)
+0x543c841: mov dword [rsi+4], 2              ; ctl->state = 2  (rsi=ctl)
+0x543c848: lea rcx, [rsi+0x30]               ; CV
+0x543c84c: call [rip+...]                    ; KERNEL32!WakeConditionVariable (IAT 0x6900568)
+0x543c852: mov rcx, rbx                      ; SRW = ctl+0x28
+0x543c855: call [rip+...]                    ; KERNEL32!ReleaseSRWLockExclusive (IAT 0x6900318)
+0x543c85b: pop rax
+0x543c85c: lea rcx, [rip+...]                ; реестр .data:0x6B5A888 (арг1 тела)
+0x543c863: mov rdx, r14                      ; thread-obj (арг2 тела)
+0x543c866: jmp 0x30b920                      ; хвостовой вызов тела: ret вернётся в 0x30b7ac
+```
+Корректность: (i) живые регистры на 0x30b7a7 — только rsi/rbx/r14/rdi
+(callee-saved) — трамплин их не трогает; rax/rcx/rdx мертвы или перезагружаются;
+(ii) выравнивание стека: вход rsp≡8 → push rax → ≡0 перед обоими call;
+(iii) unwinding: трамплин без собственного кадра (push/pop сбалансированы до
+jmp), тело возвращает напрямую в 0x30b7ac — стек выглядит как прямой вызов
+тела; (iv) CFG: оба вызова — те же IAT-цели, что и в оригинале; (v) SRW/CV
+протокол самосериализуется: ребёнок не может установить state=2 раньше, чем
+родитель уснёт в SleepCV (ребёнок блокируется на acquire ctl+0x28);
+(vi) TNP-сканер: в новых байтах нет паттернов 0F A2 / 0F BC / F3-префиксов
+(ложных CPUID/TZCNT-сайтов не добавляется); once-guard 0x4f29..0x4f6b не
+тронут — FREELOCK-автодетект работает как раньше.
+
+Механика разрыва дедлока: main (держит once-SRW в mi_process_init) → спавнер →
+CV-сон; T (новый тред) → обёртка → acquire(ctl+0x28) ОК → assert ОК →
+ТРАМПЛИН: state=2, Wake, Release → main просыпается, выходит из CV-цикла,
+отпускает ctl+0x28, спавнер возвращается, вложенная аллокация завершается,
+mi_process_init завершается, once-SRW ОСВОБОЖДАЕТСЯ → тело T (регистрация,
+malloc) больше не блокируется навсегда — ждёт только естественного завершения
+init. Цикл «main ждёт T, T ждёт main» разорван: после раннего establishment
+прогресс main не зависит от T.
+
+### 3. Само-верификация по дизассемблеру (обязательство задачи)
+- call-сайт 0x30b7a7 → call 0x14543c840 (подтверждено);
+- трамплин: цели rip-relative вызовов = IAT 0x6900568 (WakeConditionVariable) и
+  0x6900318 (ReleaseSRWLockExclusive) — имена сверены с таблицей импорта
+  ПАТЧЕННОГО файла; lea → .data 0x6b5a888 (записываемая секция, реестр);
+  jmp → 0x30b920 (тело);
+- establishment-блок 0x30b827..0x30b840 = NOP, следующий код (mov eax,[rsi];
+  lock dec [rsi] @0x30b841/0x30b843) не тронут;
+- PE: .text VS=0x543b880 покрывает трамплин (0x543c840+44 ≤ 0x543c880),
+  пересечения с .rdata нет (0x543d000), raw 0x543ba00 ≥ VS;
+- спавн-гейт в новой сборке: для ЭТОГО пути — отсутствует как класс: родитель
+  больше не содержит блокирующего ожидания между spawn и возвратом.
+
+### 4. Регрессия на риге (wine 10.0, Debian 13, локальная распаковка .deb без root)
+Оригинал и патченный прогнаны одинаково; выводы сравнены:
+- opencode-fixed.exe (2.4.2) --version → `opencode v2.4.2`, exit 0 (оригинал
+  идентичен);
+- opencode-fixed-1.19.6.exe --version → `1.19.6`, exit 0 (оригинал идентичен);
+- --help: 44 строки, идентично оригиналу;
+- run "say hello world in one word": оба (оригинал и патченный) завершаются
+  одинаково за секунды без зависания (под wine — одинаково с EBADF-ошибкой
+  окружения, выводы идентичны);
+- баннер "CPU: sse42 popcnt avx avx2 avx512" — фича-детект не тронут (на
+  Penryn под TNP-спуфом останется «CPU: sse42 popcnt»);
+- ловушек/AVX в новых байтах нет (п.2-vi).
+Примечание: wine-прогон НЕ воспроизводит сам дедлок (нужен TNP-тайминг) — он
+доказывает неразрушительность патча; разрыв цикла доказан структурно (п.2) и
+будет подтверждён TNP-ретестом.
+
+### 5. Ответ на вопрос «убран ли спавн из первого malloc-пути ПОЛНОСТЬЮ»
+НЕТ, и это правильно: CreateThread остаётся (это спавн прикладного/JSC-треда,
+не mimalloc-треда). Из первого malloc-пути убрано БЛОКИРУЮЩЕЕ ОЖИДАНИЕ
+завершения spawned-треда: main больше не паркуется в фазе-2 (CV-цикл
+0x30b4d0..0x30b4e7 более не ожидает state==2, ребёнок ставит его ДО тела).
+Тред создаётся неблокирующе; регистрация доезжает асинхронно. Спавны СОБСТВЕННО
+mimalloc (scavenger) исчезают полностью с вектором-1 (diff ниже) — но они и
+не были участником дедлока.
+
+### 6. Сорц-патч mimalloc-форка 92ef6587 (вектор-1, гигиена, порт v3.6.0)
+Полный diff: download/mimalloc-fork-92ef6587-b2073.diff (94 строки). Суть:
+- src/scavenger.c: _mi_scavenger_start (обе платформы) — ранний return перед
+  спавном (#if 0 вокруг CreateThread/pthread_create-блоков); running остаётся
+  0 → все остальные scavenger-сайты вырождаются в no-op (это штатная
+  конфигурация mimalloc_scavenger=0);
+- src/init.c:428-432 — гейт _mi_scavenger_start_lazy() удалён;
+- src/theap.c:380 — ленивый старт удалён (mi_on_thread_idle_start всегда
+  возвращает false → инлайн-обработка, как в апстриме);
+- src/arena.c:1688 — инлайн-purge на пути освобождения включён обратно
+  (_mi_arenas_try_purge(false,false,subproc,0) — ядро подхода v3.6.0).
+Проверено: сборка libmimalloc.a чистая (cmake, rc=0), смоук 5 потоков × 20k
+malloc/free → exit 0. Для opencode purge не нужен для корректности (в ванильном
+3.5.3 scavenger-слоя нет вообще — B-2069); включённый инлайн-purge возвращает
+память ОС без фонового треда.
+Замечание по таймингу: форк ставит arena_purge_mult=1/100мс «под scavenger»;
+без него можно вернуть апстримные 4×1000мс (опционально, на корректность не
+влияет).
+
+### 7. Bun-слой (вектор-2, соурс-эквивалент для второй ИИ)
+Обёртка 0x30b6e0/спавнер 0x30b220 — Zig/C++-код рантайма bun 1.4.4 (вероятнее
+всего WTF-подобный threading вендора bun; точный файл в сорцах bun/WebKit-fork
+не пинирован — ребро init→спавнер косвенное, п.0-2). Соурс-фикс по этому
+рычагу: в обёртке дочернего треда сигнал «started» (state=2 + Wake + Release)
+перенести ПЕРЕД вызовом регистрации (тела 0x30b920), с оговоркой задачи:
+если потребители ждут «зарегистрирован», развести состояния
+spawned/registered и/или пре-аллоцировать ноду реестра 0x18 в родителе ДО
+spawn (не через mimalloc-once путь). Байт-карта рычагов: establishment
+0x30b827/0x30b832/0x30b83b; call тела 0x30b7a7; assert 0x30b70f; CV-цикл
+родителя 0x30b4d0-0x30b4e7; реестр .data:0x6B5A888.
+
+### 8. Артефакты (download/)
+- opencode-fixed.exe — патченный 2.4.2 (основной, версия ретеста), 278 504 840 Б;
+- opencode-fixed-1.19.6.exe — патченный 1.19.6 (анализный близнец), 213 026 184 Б;
+- mimalloc-fork-92ef6587-b2073.diff — сорц-патч вектора-1;
+- pass-B2073-ОТЧЁТ.md — копия этого раздела;
+- скрипты песочницы: scripts/b2073/{make_fixed.py, graph*.py, disx.py, cave.py,
+  vtscan.py, verify*.py, wineshim.c} + wine-регрессия.
+SHA256 патченных:
+- opencode-fixed.exe:        7d19bec572e1e9b45250f842b6020b97d8a761c2c76f71135f3003b2fd251bc5
+- opencode-fixed-1.19.6.exe: c16500471dec88d77ee1e102d3637ca03f87f16ab13d96a930dce821409cb17c
+
+### 9. Протокол ретеста на TNP-машине (user)
+1. Прогнать матрицу: `pass.exe -mode tnp -- opencode-fixed.exe --version`,
+   `--help`, `run "..."`, `serve` (server-mode — главный сценарий).
+2. Для чистого доказательства фикса отключить костыль:
+   `PASS_TNP_NO_FREELOCK=1` (auto-FREELOCK иначе замаскирует результат);
+   PASS_TNP_UNSTICK не включать.
+3. При зелёном server-mode — B-2073-B: снять FREELOCK/UNSTICK-пути из
+   pass_tnp.c (серия B-206x закрывается).
+4. Ожидание: main больше не паркуется в фазе-2 (HANGW не должен показывать
+   NtWaitForAlertByThreadId с rcx=ctl+0x28 у main); треды инвентаризуются
+   штатно; «CPU: sse42 popcnt» в баннере остаётся.
+
+### 10. Полный diff mimalloc-форка 92ef6587 (вектор-1)
+
+```diff
+diff -ur src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb/src/arena.c src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb-patched/src/arena.c
+--- src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb/src/arena.c	2026-10-04 23:02:22.000000000 +0000
++++ src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb-patched/src/arena.c	2026-12-18 08:03:13.519136210 +0000
+@@ -1686,7 +1686,9 @@
+   }
+ 
+   // try to purge expired decommits
+-  // _mi_arenas_try_purge(false, false, NULL);
++  // fork-fix (B-2073): purge inline again (upstream v3.6.0 approach) -- there is no
++  // background scavenger thread; only already-expired slices are touched.
++  _mi_arenas_try_purge(false, false, subproc, 0);
+ }
+ 
+ // Purge the arenas; if `force_purge` is true, amenable parts are purged even if not yet expired
+diff -ur src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb/src/init.c src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb-patched/src/init.c
+--- src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb/src/init.c	2026-10-04 23:02:22.000000000 +0000
++++ src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb-patched/src/init.c	2026-12-18 08:03:13.518136204 +0000
+@@ -425,11 +425,8 @@
+ 
+   mi_subproc_stat_increase(_mi_theap_subproc(theap), threads, 1);  // or theap stats and wait for merge?
+   // _mi_verbose_message("thread init: 0x%zx\n", _mi_thread_id());
+-  if (theap->tld != &mi_process_tld_main) {
+-    // a second thread: a good moment to start the scavenger thread (not from the process initializer, see
+-    // `_mi_scavenger_start_lazy`, and not from deep inside a free where a purge finds it missing)
+-    _mi_scavenger_start_lazy();
+-  }
++  // fork-fix (B-2073): scavenger start removed -- no background thread is ever spawned
++  // from the thread-init path (upstream v3.6.0 approach, inline purge).
+   return theap;
+ }
+ 
+diff -ur src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb/src/scavenger.c src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb-patched/src/scavenger.c
+--- src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb/src/scavenger.c	2026-10-04 23:02:22.000000000 +0000
++++ src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb-patched/src/scavenger.c	2026-12-18 08:03:13.518136204 +0000
+@@ -310,11 +310,21 @@
+   if (mi_atomic_load_acquire(&_mi_scavenger_running) != 0) return;
+   if (!mi_option_is_enabled(mi_option_scavenger)) return;
+   if (mi_option_get(mi_option_purge_delay) <= 0) return;
++  // fork-fix (B-2073): never spawn a background thread from inside the allocator.
++  // Port of the upstream v3.6.0 approach: purge runs inline (see `_mi_arenas_free`).
++  // Rationale: a spawn-with-started-handshake reachable from the first-allocation
++  // path deadlocks against the process-init once-guard held by the spawning thread
++  // (bun 1.4.4 Windows, mimalloc fork 92ef6587). Keeping `running == 0` makes every
++  // other scavenger site a no-op, which is the already-supported `mimalloc_scavenger=0`
++  // configuration. Park/sweep hand-off degrades to inline idle handling (upstream behavior).
++  return;
++#if 0
+   mi_atomic_store_release(&_mi_scavenger_running, (uintptr_t)1);
+   _mi_scavenger_thread = CreateThread(NULL, 0, &mi_scavenger_thread_main, NULL, 0, NULL);
+   if (_mi_scavenger_thread == NULL) {
+     mi_atomic_store_release(&_mi_scavenger_running, (uintptr_t)0);
+   }
++#endif
+ }
+ 
+ void _mi_scavenger_stop(void) {
+@@ -364,6 +374,15 @@
+   if (mi_atomic_load_acquire(&_mi_scavenger_running) != 0) return;
+   if (!mi_option_is_enabled(mi_option_scavenger)) return;
+   if (mi_option_get(mi_option_purge_delay) <= 0) return;
++  // fork-fix (B-2073): never spawn a background thread from inside the allocator.
++  // Port of the upstream v3.6.0 approach: purge runs inline (see `_mi_arenas_free`).
++  // Rationale: a spawn-with-started-handshake reachable from the first-allocation
++  // path deadlocks against the process-init once-guard held by the spawning thread
++  // (bun 1.4.4 Windows, mimalloc fork 92ef6587). Keeping `running == 0` makes every
++  // other scavenger site a no-op, which is the already-supported `mimalloc_scavenger=0`
++  // configuration. Park/sweep hand-off degrades to inline idle handling (upstream behavior).
++  return;
++#if 0
+   mi_atomic_store_release(&_mi_scavenger_running, (uintptr_t)1);
+   mi_scav_init();
+   // Block all signals on the scavenger thread. It runs before the host has set
+@@ -394,6 +413,7 @@
+     mi_atomic_store_release(&_mi_scavenger_joinable, (uintptr_t)1);
+   }
+   pthread_sigmask(SIG_SETMASK, &old, NULL);
++#endif
+ }
+ 
+ void _mi_scavenger_stop(void) {
+diff -ur src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb/src/theap.c src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb-patched/src/theap.c
+--- src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb/src/theap.c	2026-10-04 23:02:22.000000000 +0000
++++ src/mimalloc-92ef6587c57b262f6e6abf513f7776a2f8d12aeb-patched/src/theap.c	2026-12-18 08:03:13.519136210 +0000
+@@ -377,8 +377,8 @@
+   if (tld->thread_id != _mi_thread_id()) return false;
+   // the scavenger only sweeps the main subproc, so a thread elsewhere would never be swept
+   if (tld->subproc != _mi_subproc_main()) return false;
+-  _mi_scavenger_start_lazy();
+-  if (!_mi_scavenger_is_running()) return false;
++  // fork-fix (B-2073): no scavenger thread: never hand off -- always sweep inline (see scavenger.c)
++  if (!_mi_scavenger_is_running()) return false;  // always false now: upstream no-handoff behavior
+ 
+   // Already parked (a second `_start` without an `_end`): the scavenger may be reading the fields
+   // below right now. Only this thread takes the state out of RUNNING, so past this check they are ours.
+
+```
